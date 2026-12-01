@@ -7,9 +7,11 @@ const {client}=require('./http.cjs');
 const policy=require('./policy.cjs');
 const {callDirect}=require('./publication-fence.cjs');
 const {selectRecoveryTarget,recoveryAssetBinding,verifyRecoveryArchive,verifyRecoveryOrigin,verifyRecoverySite}=require('./recovery-target.cjs');
+const {pagesStatus,validatePagesEvidence}=require('./pages-evidence.cjs');
 
 const commands=new Set(['status','enter','enroll','reconcile','approve-baseline','cancel-baseline','close']);
-const pagesStates={succeed:'succeeded',deployment_failed:'failed',cancelled:'cancelled'};
+const pagesStates={succeed:'succeeded',deployment_failed:'failed',deployment_perms_error:'failed',
+  deployment_content_failed:'failed',deployment_cancelled:'cancelled',cancelled:'cancelled'};
 
 async function refreshRecoveryEvidence({entered,state,http,now=Date.now}){
   const evidence={...entered};
@@ -47,9 +49,20 @@ async function refreshRecoveryEvidence({entered,state,http,now=Date.now}){
     if(lease.phase==='DEPLOYING'){
       const pages=evidence.pages;
       assert.match(pages.deploymentId,/^[A-Za-z0-9_-]{1,128}$/);
-      const actualPages=(await http.gh('/pages/deployments/'+pages.deploymentId)).json();
-      assert.equal(pagesStates[actualPages.status],pages.status,'Pages state is still unconfirmed');
-      assert.ok(Object.hasOwn(pagesStates,actualPages.status));
+      const artifact=lease.kind==='baseline'?'sync-recovery-evidence':'sync-pages-request';
+      const record=await http.runEvidence(actual.id,artifact,'pages-deployment.json');
+      validatePagesEvidence(record,{runId:actual.id,sourceSha:actual.head_sha,target:lease.target,
+        receiptSha256:lease.releaseSha256,inventorySha256:lease.inventorySha256??record.inventorySha256});
+      assert.equal(record.deploymentId,pages.deploymentId,'Pages ID is not the recorded deployment for this run');
+      const actualStatus=await pagesStatus(http,record.deploymentId);
+      assert.ok(Object.hasOwn(pagesStates,actualStatus),'Pages state is still unconfirmed');
+      assert.equal(pagesStates[actualStatus],pages.status,'Pages state is still unconfirmed');
+      if(pages.status!=='succeeded'){
+        const observed=await http.published();
+        assert.ok(observed.verified && policy.same(observed,publicRevision) && observed.receiptEntry.sha256===sha256,
+          'Previous public bundle is not verified; keep the lease');
+        evidence.previousBundleVerified=true;
+      }
     }
   }
   return {...evidence,observedAt:now()};

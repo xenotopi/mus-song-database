@@ -7,6 +7,7 @@ const {createHash,createHmac,randomBytes}=require('node:crypto');
 const config=require('./config.json');
 const {requirePagesDeployment}=require('./publication-mode.cjs');
 const {selectRecoveryTarget,recoveryAssetBinding}=require('./recovery-target.cjs');
+const {assertOwnerDispatch}=require('./publication-approval.cjs');
 
 const domain='musdb-publication-v1';
 const operations={
@@ -76,8 +77,7 @@ function invocation(action,env){
   assert.equal(env.GITHUB_WORKFLOW_REF,config.repository+'/'+workflow+'@'+env.GITHUB_REF);
   const auto=env.GITHUB_EVENT_NAME==='workflow_run';
   if(auto)assert.ok(!baseline&&env.MUSDB_EVENT_PUBLICATION_ENABLED==='true'&&env.GITHUB_RUN_ATTEMPT==='1');
-  else assert.equal(env.GITHUB_EVENT_NAME,'workflow_dispatch');
-  if(baseline)assert.equal(env.GITHUB_RUN_ATTEMPT,'1');
+  else assertOwnerDispatch(env,workflow);
   if(action==='check')assert.ok(auto);
   assert.match(env.GITHUB_RUN_ID,/^[1-9][0-9]{0,19}$/);
   assert.match(env.GITHUB_RUN_ATTEMPT,/^[1-9][0-9]{0,5}$/);

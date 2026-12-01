@@ -19,8 +19,18 @@ on:
         description: One-time approval recorded by the publication coordinator
         type: string
         default: ''
+      failed_publisher_run_id:
+        description: Failed publisher Run ID with an independently recorded Pages deployment
+        type: string
+        required: true
 
 permissions: {}
+env:
+  MUSDB_EVENT_ACTOR_ID: ${{ vars.MUSDB_EVENT_ACTOR_ID }}
+  MUSDB_PAGES_DEPLOY_ENABLED: ${{ vars.MUSDB_PAGES_DEPLOY_ENABLED }}
+  MUSDB_RUN_REF_PROTECTED: ${{ github.ref_protected }}
+  RECOVERY_TARGET: ${{ inputs.recovery_target }}
+  FAILED_RUN: ${{ inputs.failed_publisher_run_id }}
 
 concurrency:
   group: musdb-pages-production
@@ -31,6 +41,7 @@ jobs:
     if: >-
       github.repository == 'xenotopi/mus-song-database' && github.repository_id == '1318600615' &&
       github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 &&
+      vars.MUSDB_EVENT_ACTOR_ID != '' && format('{0}', github.actor_id) == vars.MUSDB_EVENT_ACTOR_ID &&
       inputs.deploy == true && inputs.recovery_target != 'none' && inputs.recovery_ticket != '' &&
       vars.MUSDB_AUTO_SYNC_ENABLED != 'true' && vars.MUSDB_EVENT_MONITOR_ENABLED != 'true' && vars.MUSDB_EVENT_PUBLICATION_ENABLED != 'true' &&
       vars.MUSDB_PUBLICATION_FENCE_ENABLED == 'true' && vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true'
@@ -39,19 +50,16 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pages: read
     outputs:
       allowed: ${{ steps.diff.outputs.allowed }}
-      run_id: ${{ steps.diff.outputs.run_id }}
-      receipt_sha256: ${{ steps.diff.outputs.receipt_sha256 }}
-      inventory_sha256: ${{ steps.diff.outputs.inventory_sha256 }}
-      target_sha256: ${{ steps.diff.outputs.target_sha256 }}
-      release_id: ${{ steps.diff.outputs.release_id }}
-      asset_id: ${{ steps.diff.outputs.asset_id }}
+      target_sha256: ${{ steps.selection.outputs.target_sha256 }}
+      release_id: ${{ steps.selection.outputs.release_id }}
+      asset_id: ${{ steps.selection.outputs.asset_id }}
+      failed_run_id: ${{ steps.selection.outputs.failed_run_id }}
+      pages_artifact_id: ${{ steps.archive.outputs.id }}
     env:
       GITHUB_TOKEN: ${{ github.token }}
-      MUSDB_PAGES_DEPLOY_ENABLED: ${{ vars.MUSDB_PAGES_DEPLOY_ENABLED }}
-      MUSDB_RUN_REF_PROTECTED: ${{ github.ref_protected }}
-      RECOVERY_TARGET: ${{ inputs.recovery_target }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -63,7 +71,13 @@ jobs:
           package-manager-cache: false
       - id: selection
         name: Verify the pinned Recovery Release and Asset against GitHub
-        run: node tools/auto-sync/cli.cjs recovery-select --target="$RECOVERY_TARGET" --out="$RUNNER_TEMP/recovery-select"
+        run: node tools/auto-sync/cli.cjs recovery-select --target="$RECOVERY_TARGET" --failed-run-id="$FAILED_RUN" --out="$RUNNER_TEMP/recovery-select"
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: sync-validated-site
+          run-id: ${{ steps.selection.outputs.failed_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/failed-site
       - name: Download and verify the Release Asset before extraction
         env:
           ASSET_ID: ${{ steps.selection.outputs.asset_id }}
@@ -77,23 +91,43 @@ jobs:
           mkdir "$RUNNER_TEMP/pages-recovery"
           unzip -q "$archive" -d "$RUNNER_TEMP/pages-recovery"
       - id: diff
-        name: Verify the recovery bundle against the current published inventory
-        run: node tools/auto-sync/cli.cjs recovery-diff --target="$RECOVERY_TARGET" --site="$RUNNER_TEMP/pages-recovery" --out="$RUNNER_TEMP/recovery-diff"
-      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+        name: Bind recovery to the failed Pages deployment and pinned package
+        env:
+          MUSDB_BASELINE_RECOVERY_TICKET: ${{ inputs.recovery_ticket }}
+        run: node tools/auto-sync/cli.cjs recovery-diff --target="$RECOVERY_TARGET" --failed-run-id="$FAILED_RUN" --failed="$RUNNER_TEMP/failed-site" --site="$RUNNER_TEMP/pages-recovery" --out="$RUNNER_TEMP/recovery-diff"
+      - id: pages_archive
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
         if: vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps.diff.outputs.allowed == 'true'
         with:
           path: ${{ runner.temp }}/pages-recovery
+      - id: archive
+        if: steps.diff.outputs.allowed == 'true'
+        env:
+          ARCHIVE_ID: ${{ steps.pages_archive.outputs.artifact_id }}
+        run: |
+          [[ "$ARCHIVE_ID" =~ ^[1-9][0-9]*$ ]]
+          printf 'id=%s\n' "$ARCHIVE_ID" >> "$GITHUB_OUTPUT"
+
+  approve:
+    needs: prepare
+    if: vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && needs.prepare.outputs.allowed == 'true'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    environment: musdb-pages-approval
+    steps:
+      - run: echo 'Recovery approval must match this run, incident and pinned asset.'
 
   deploy:
     if: >-
       needs.prepare.outputs.allowed == 'true' && inputs.deploy == true && inputs.recovery_target != 'none' &&
       inputs.recovery_ticket != '' && github.repository == 'xenotopi/mus-song-database' && github.repository_id == '1318600615' &&
       github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 &&
+      vars.MUSDB_EVENT_ACTOR_ID != '' && format('{0}', github.actor_id) == vars.MUSDB_EVENT_ACTOR_ID &&
       vars.MUSDB_AUTO_SYNC_ENABLED != 'true' && vars.MUSDB_EVENT_MONITOR_ENABLED != 'true' && vars.MUSDB_EVENT_PUBLICATION_ENABLED != 'true' &&
       vars.MUSDB_PUBLICATION_FENCE_ENABLED == 'true' && vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true'
-    needs: prepare
+    needs: [prepare, approve]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -101,7 +135,6 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -118,20 +151,30 @@ jobs:
           set -euo pipefail
           settings=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq '[.build_type, .cname, .https_enforced] | @tsv')
           test "$settings" = $'workflow\tmus-song-db.com\ttrue'
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: sync-validated-site
+          run-id: ${{ needs.prepare.outputs.failed_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/failed-site
+      - name: Read back the exact recovery ZIP before the final check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_ID: ${{ needs.prepare.outputs.asset_id }}
+        run: |
+          set -euo pipefail
+          [[ "$ASSET_ID" =~ ^[1-9][0-9]*$ ]]
+          archive="$RUNNER_TEMP/recovery.zip"
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" > "$archive"
+          node tools/auto-sync/cli.cjs recovery-archive --target="$RECOVERY_TARGET" --archive="$archive" --out="$RUNNER_TEMP/recovery-archive"
+          mkdir "$RUNNER_TEMP/pages-recovery"
+          unzip -q "$archive" -d "$RUNNER_TEMP/pages-recovery"
       - id: baseline
-        name: Recheck the published inventory before consuming the approval
+        name: Check live failed deployment bytes and the bound approval
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          MUSDB_PAGES_DEPLOY_ENABLED: ${{ vars.MUSDB_PAGES_DEPLOY_ENABLED }}
-          MUSDB_RUN_REF_PROTECTED: ${{ github.ref_protected }}
-          BASELINE_RUN: ${{ needs.prepare.outputs.run_id }}
-          BASELINE_RECEIPT: ${{ needs.prepare.outputs.receipt_sha256 }}
-          BASELINE_INVENTORY: ${{ needs.prepare.outputs.inventory_sha256 }}
-          RECOVERY_TARGET: ${{ inputs.recovery_target }}
-          RECOVERY_TARGET_SHA256: ${{ needs.prepare.outputs.target_sha256 }}
-          RECOVERY_RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
-          RECOVERY_ASSET_ID: ${{ needs.prepare.outputs.asset_id }}
-        run: node tools/auto-sync/cli.cjs recheck-recovery --target="$RECOVERY_TARGET" --target-sha256="$RECOVERY_TARGET_SHA256" --release-id="$RECOVERY_RELEASE_ID" --asset-id="$RECOVERY_ASSET_ID" --run-id="$BASELINE_RUN" --receipt-sha256="$BASELINE_RECEIPT" --inventory-sha256="$BASELINE_INVENTORY" --out="$RUNNER_TEMP/recovery-diff"
+          MUSDB_BASELINE_RECOVERY_TICKET: ${{ inputs.recovery_ticket }}
+        run: node tools/auto-sync/cli.cjs recheck-recovery --target="$RECOVERY_TARGET" --failed-run-id="$FAILED_RUN" --failed="$RUNNER_TEMP/failed-site" --site="$RUNNER_TEMP/pages-recovery" --out="$RUNNER_TEMP/recovery-diff"
       - id: recovery
         name: Consume the baseline approval and hold the publication fence
         if: steps.baseline.outputs.allowed == 'true'
@@ -148,5 +191,22 @@ jobs:
         run: node tools/auto-sync/publication-fence.cjs baseline-begin
       - id: deployment
         if: vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps.baseline.outputs.allowed == 'true' && steps.recovery.outputs.allowed == 'true'
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MUSDB_PAGES_ARTIFACT_ID: ${{ needs.prepare.outputs.pages_artifact_id }}
+        run: node tools/auto-sync/pages-request.cjs "$RUNNER_TEMP/recovery-diff/pages-binding.json" "$RUNNER_TEMP/recovery-diff/pages-deployment.json"
+      - name: Verify restored public bytes and keep the coordinator lease
+        if: steps.deployment.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node tools/auto-sync/cli.cjs recovery-verify --target="$RECOVERY_TARGET" --site="$RUNNER_TEMP/pages-recovery" --deployment="$RUNNER_TEMP/recovery-diff/pages-deployment.json" --out="$RUNNER_TEMP/recovery-diff"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        if: always()
+        with:
+          name: sync-recovery-evidence
+          path: |
+            ${{ runner.temp }}/recovery-diff/pages-deployment.json
+            ${{ runner.temp }}/recovery-diff/recovery-verification.json
+          retention-days: 90
+          if-no-files-found: warn
       # Keep the coordinator lease until Pages and the restored bytes have been reviewed.

@@ -83,6 +83,7 @@ test('exact receipt, inventory, both revisions and path count are pinned indepen
 
 test('a recovery ticket binds the Asset ID, ZIP and both revisions before reaching the coordinator',async()=>{
   const env={GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_REPOSITORY:config.repository,
+    GITHUB_ACTOR_ID:'101',MUSDB_EVENT_ACTOR_ID:'101',
     GITHUB_REPOSITORY_ID:config.signedReadiness.repositoryId,GITHUB_REF:'refs/heads/main',GITHUB_RUN_ID:'123',GITHUB_RUN_ATTEMPT:'1',
     GITHUB_SHA:'1'.repeat(40),GITHUB_WORKFLOW_REF:config.repository+'/.github/workflows/auto-sync-pages-migration.yml@refs/heads/main',
     MUSDB_RUN_REF_PROTECTED:'true',MUSDB_PUBLICATION_FENCE_ENABLED:'true',MUSDB_PAGES_DEPLOY_ENABLED:'true',

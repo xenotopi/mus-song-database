@@ -16,6 +16,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pages: read
 concurrency:
   group: musdb-revision-monitor
   cancel-in-progress: false

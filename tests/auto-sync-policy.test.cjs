@@ -133,8 +133,9 @@ test('manual and completion-event workflows preserve the reviewed permission bou
   });
   const fenceEnv={MUSDB_DIRECT_FENCE_KEY:"${{ github.event_name == 'workflow_run' && secrets.MUSDB_DIRECT_AUTO_KEY || github.event_name == 'workflow_dispatch' && secrets.MUSDB_DIRECT_MANUAL_KEY || '' }}"};
   const buildEnv=build.steps.find(step=>step.id==='build').env;
-  assert.equal(buildEnv.MUSDB_DIRECT_FENCE_KEY,fenceEnv.MUSDB_DIRECT_FENCE_KEY);
-  delete buildEnv.MUSDB_DIRECT_FENCE_KEY;
+  assert.equal(Object.hasOwn(buildEnv,'MUSDB_DIRECT_FENCE_KEY'),false);
+  assert.equal(buildEnv.MUSDB_DIRECT_SOURCE_KEY,"${{ github.event_name == 'workflow_run' && secrets.MUSDB_DIRECT_AUTO_SOURCE_KEY || github.event_name == 'workflow_dispatch' && secrets.MUSDB_DIRECT_MANUAL_SOURCE_KEY || '' }}");
+  delete buildEnv.MUSDB_DIRECT_SOURCE_KEY;
   const deploy=publisher.jobs.deploy, baseline=expectedPublisher.jobs.deploy;
   const normalizeCondition=condition=>condition.replace(/\s+/g,' ');
   assert.equal(normalizeCondition(deploy.if),normalizeCondition([baseline.if+" && vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' &&",

@@ -90,36 +90,59 @@ async function verifiedPredecessor(http, previous, currentRunId, config) {
   }
 }
 
-function readArchiveEntry({repository, artifact, file, token}) {
+function readArchiveEntry({repository, artifact, file, token, limit=512*1024}) {
   assert.ok(Number.isSafeInteger(artifact.id) && artifact.id > 0 && artifact.digest?.startsWith('sha256:') &&
-    Number.isSafeInteger(artifact.size_in_bytes) && artifact.size_in_bytes > 0 && artifact.size_in_bytes < 512 * 1024,
+    Number.isSafeInteger(artifact.size_in_bytes) && artifact.size_in_bytes > 0 && artifact.size_in_bytes <= limit,
   'Invalid publication evidence artifact');
   assert.match(file, /^[a-z0-9-]+\.json$/);
   const bytes = execFileSync('gh', ['api', '--method', 'GET', '/repos/'+repository+'/actions/artifacts/'+artifact.id+'/zip'],
-    {maxBuffer:512*1024,timeout:25_000,windowsHide:true,env:{...process.env,GH_TOKEN:token,GH_DEBUG:'',GH_PROMPT_DISABLED:'1'}});
+    {maxBuffer:limit,timeout:25_000,windowsHide:true,env:{...process.env,GH_TOKEN:token,GH_DEBUG:'',GH_PROMPT_DISABLED:'1'}});
   assert.equal('sha256:'+sha(bytes),artifact.digest,'Publication evidence archive hash mismatch');
   const folder=fs.mkdtempSync(path.join(os.tmpdir(),'musdb-evidence-'));
   const archive=path.join(folder,'evidence.zip');
   try {
     fs.writeFileSync(archive,bytes,{flag:'wx'});
-    return JSON.parse(execFileSync('unzip',['-p',archive,file],{encoding:'utf8',timeout:10_000,maxBuffer:256*1024}));
+    return JSON.parse(execFileSync('unzip',['-p',archive,file],{encoding:'utf8',timeout:10_000,maxBuffer:limit}));
   } finally {
     if(fs.existsSync(archive))fs.unlinkSync(archive);
     fs.rmdirSync(folder);
   }
 }
 
+function artifactIdentity(artifact,runId,name) {
+  assert.ok(Number.isSafeInteger(artifact?.id) && artifact.id>0 && artifact.workflow_run?.id===runId &&
+    artifact.name===name && /^sha256:[a-f0-9]{64}$/.test(artifact.digest??'') &&
+    Number.isFinite(Date.parse(artifact.expires_at)), 'Invalid publication Artifact identity');
+  return {id:artifact.id,name,runId,digest:artifact.digest,expiresAt:artifact.expires_at};
+}
+
+async function listEvidenceArtifacts(gh,runId) {
+  const inventory=(await gh('/actions/runs/'+runId+'/artifacts?per_page=100')).json();
+  assert.ok(Array.isArray(inventory.artifacts) && inventory.artifacts.length===inventory.total_count,'Incomplete run artifact list');
+  return inventory.artifacts;
+}
+
 function makeEvidenceReader({gh, config, token, decode=readArchiveEntry}) {
-  return async (runId, name, file) => {
+  return async (runId, name, file, {expected,now=Date.now()}={}) => {
     assert.ok(Number.isSafeInteger(runId) && runId > 0 && token,'Evidence requires a verified GitHub run and reader');
-    const inventory=(await gh('/actions/runs/'+runId+'/artifacts?per_page=100')).json();
-    assert.equal(inventory.artifacts?.length,inventory.total_count,'Incomplete run artifact list');
-    const matches=inventory.artifacts.filter(artifact=>artifact.name===name && artifact.expired===false);
+    const matches=(await listEvidenceArtifacts(gh,runId)).filter(artifact=>artifact.name===name);
+    if(matches.length===0 && expected && now>=Date.parse(expected.expiresAt)){
+      const artifact=(await gh('/actions/artifacts/'+expected.id)).json();
+      assert.deepEqual(artifactIdentity(artifact,runId,name),expected,'Publication Artifact identity changed');
+      assert.equal(artifact.expired,true,'Artifact expiry unconfirmed');
+      throw Object.assign(new Error('Publication Artifact expired'),{code:'PUBLICATION_EVIDENCE_EXPIRED'});
+    }
     assert.equal(matches.length,1,'Missing or ambiguous publication evidence');
     assert.equal(matches[0].workflow_run?.id,runId,'Evidence artifact run mismatch');
-    return decode({repository:config.repository,artifact:matches[0],file,token});
+    if(expected)assert.deepEqual(artifactIdentity(matches[0],runId,name),expected,'Publication Artifact identity changed');
+    if(matches[0].expired===true && expected && now>=Date.parse(expected.expiresAt)){
+      throw Object.assign(new Error('Publication Artifact expired'),{code:'PUBLICATION_EVIDENCE_EXPIRED'});
+    }
+    assert.equal(matches[0].expired,false,'Invalid publication evidence expiry');
+    const limit=name==='sync-build-receipt' && file==='build.json'?16*1024*1024:512*1024;
+    return decode({repository:config.repository,artifact:matches[0],file,token,limit});
   };
 }
 
 module.exports = {assertPublisherRun, makeEvidenceReader, pagesStatus, publisherJobs, validatePagesEvidence,
-  verifiedPredecessor, verifiedPublication};
+  verifiedPredecessor, verifiedPublication,artifactIdentity,listEvidenceArtifacts};

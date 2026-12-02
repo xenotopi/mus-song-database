@@ -6,8 +6,12 @@ const config=require('./config.json');
 const {client}=require('./http.cjs');
 const policy=require('./policy.cjs');
 const {callDirect}=require('./publication-fence.cjs');
-const {selectRecoveryTarget,recoveryAssetBinding,verifyRecoveryArchive,verifyRecoveryOrigin,verifyRecoverySite}=require('./recovery-target.cjs');
+const {resolveRecoveryTarget,recoveryAssetBinding,verifyRecoveryOrigin,verifyRecoverySite}=require('./recovery-target.cjs');
+const {fileDigest}=require('./archive-upload.cjs');
+const {inspectZip}=require('./public-archive-zip.cjs');
 const {pagesStatus,validatePagesEvidence}=require('./pages-evidence.cjs');
+const {verifyRecoveryDiff}=require('./recovery-diff.cjs');
+const {verifySite}=require('./site.cjs');
 
 const commands=new Set(['status','enter','enroll','reconcile','approve-baseline','cancel-baseline','close']);
 const pagesStates={succeed:'succeeded',deployment_failed:'failed',deployment_perms_error:'failed',
@@ -69,7 +73,7 @@ async function refreshRecoveryEvidence({entered,state,http,now=Date.now}){
 }
 
 async function main(){
-  const command=process.argv[2];
+  let command=process.argv[2];
   assert.ok(commands.has(command));
   const key=process.env.MUSDB_DIRECT_OPERATOR_KEY;
   delete process.env.MUSDB_DIRECT_OPERATOR_KEY;
@@ -80,17 +84,31 @@ async function main(){
   }
   let payload=JSON.parse(fs.readFileSync(process.argv[3],'utf8'));
   if(command==='approve-baseline'){
-    const {archive,bundle,targetId,incident,serial,ticket,sourceSha}=payload;
-    const target=selectRecoveryTarget(targetId);
+    const {archive,bundle,targetId,incident,serial,ticket,sourceSha,failedBundle,failedRunId,recoveryRunId}=payload;
+    const http=client(config,{token:process.env.MUSDB_RECOVERY_GITHUB_READER});
+    const target=await resolveRecoveryTarget({http,config,id:targetId,failedRunId});
     const asset=recoveryAssetBinding(target);
     assert.equal(typeof archive,'string','A local verified recovery ZIP is required');
     assert.equal(typeof bundle,'string','A local verified recovery bundle is required');
-    verifyRecoveryArchive(target,fs.readFileSync(archive));
-    verifyRecoverySite(target,bundle);
-    const http=client(config,{token:process.env.MUSDB_RECOVERY_GITHUB_READER});
+    const bytes=await fileDigest(archive);
+    assert.ok(bytes.size===target.archiveBytes && bytes.sha256===target.archiveSha256,'Recovery archive SHA256 or size mismatch');
+    verifyRecoverySite(target,null,()=>inspectZip(archive));
+    const previous=verifyRecoverySite(target,bundle);
     assert.equal(await http.mainSha(),sourceSha,'Approval source is not latest main');
-    await verifyRecoveryOrigin({http,target});
     payload={incident,serial,ticket,sourceSha,targetId,targetSha256:target.targetSha256,asset};
+    if(targetId==='previous-verified'){
+      assert.ok(Number.isSafeInteger(recoveryRunId) && recoveryRunId>failedRunId,'Approval requires the exact recovery Run ID');
+      const run=(await http.gh('/actions/runs/'+recoveryRunId)).json();
+      assert.ok(run.id===recoveryRunId && run.head_sha===sourceSha && run.head_branch===config.branch &&
+        run.path==='.github/workflows/auto-sync-pages-migration.yml' && run.run_attempt===1 && run.event==='workflow_dispatch' &&
+        run.repository?.id===Number(config.signedReadiness.repositoryId) && run.head_repository?.id===run.repository.id &&
+        run.status!=='completed' && String(run.actor?.id)===process.env.MUSDB_EVENT_ACTOR_ID,
+      'Approval does not bind an active approved recovery execution');
+      const diff=await verifyRecoveryDiff({http,config,previous,failed:verifySite(failedBundle),failedRunId,target,checkBytes:true});
+      assert.equal(diff.status,'PASS','Public state does not require recovery');
+      command='approve-predecessor';
+      Object.assign(payload,{predecessor:target,failed:diff.incident,recoveryRunId:String(recoveryRunId)});
+    } else await verifyRecoveryOrigin({http,target});
   }
   if(command==='reconcile'||command==='close'){
     const state=(await send('status',{})).view;

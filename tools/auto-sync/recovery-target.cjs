@@ -4,6 +4,8 @@ const assert = require('node:assert/strict');
 const {same, sha} = require('./policy.cjs');
 const {verifySite} = require('./site.cjs');
 const targets = require('./recovery-targets.json');
+const {assertPublisherRun,publisherJobs}=require('./pages-evidence.cjs');
+const {archiveKey,archiveBinding}=require('./publication-archive.cjs');
 
 function selectRecoveryTarget(id) {
   assert.ok(Object.hasOwn(targets, id), 'Recovery target is not approved');
@@ -18,6 +20,78 @@ function recoveryAssetBinding(target) {
     'Recovery Release and Asset IDs are not pinned');
   return {releaseId:target.releaseId, assetId:target.assetId, archiveSha256:target.archiveSha256,
     dataRevision:target.dataRevision, outputRevision:target.outputRevision};
+}
+
+async function resolveRecoveryTarget({http,config,id,failedRunId}) {
+  if(id!=='previous-verified')return selectRecoveryTarget(id);
+  assert.ok(Number.isSafeInteger(failedRunId)&&failedRunId>0,'Missing failed publisher Run ID');
+  const failed=(await http.gh('/actions/runs/'+failedRunId)).json();
+  const {release,status}=await http.runEvidence(failedRunId,'sync-build-receipt','build.json');
+  assert.equal(status,'PASS','Failed Run does not have a verified candidate');
+  assert.equal(release?.runId,failedRunId);
+  assertPublisherRun(failed,release,config);
+  assert.ok(failed.status==='completed' && failed.conclusion==='failure','Failed publication is unconfirmed');
+  const jobs=await publisherJobs(http,failed);
+  assert.ok(jobs.get('build')==='success' && ['success','failure'].includes(jobs.get('deploy')) &&
+    jobs.get('verify')!=='success','Failed deployment jobs are unconfirmed');
+  const previous=release?.previousVerified;
+  assert.ok(Number.isSafeInteger(previous?.runId) && previous.runId<failedRunId,'No preceding verified publication');
+  assert.notEqual(previous.runId,44928928159,'Select the explicitly pinned historical recovery target');
+  const proof=await http.publicationArchive({runId:previous.runId,sourceSha:previous.sourceSha,
+    target:{dataRevision:previous.dataRevision,outputRevision:previous.outputRevision}});
+  assert.ok(proof.binding.fingerprint===previous.fingerprint && proof.run.run_number===previous.runNumber,
+    'Failed candidate binds a different preceding publication');
+  const {binding,zip}=proof;
+  const target={id,runId:binding.runId,sourceSha:binding.sourceSha,...binding.target,fingerprint:binding.fingerprint,
+    releaseId:proof.releaseId,releaseTag:proof.tag,assetId:zip.id,assetName:zip.name,archiveBytes:zip.size,
+    archiveSha256:zip.sha256,paths:proof.paths,receiptSha256:binding.receiptSha256,inventorySha256:binding.inventorySha256};
+  return {...target,targetSha256:sha(JSON.stringify(target))};
+}
+
+async function requireRecoveryReady(http,published,config) {
+  assert.ok(published.verified && published.release,'Current publication is unverified');
+  // Before any new deployment, the configured signer must be ready to archive it.
+  archiveKey(config,{signing:true});
+  const historical=selectRecoveryTarget('pages-44928928159');
+  if(published.runId===historical.runId){
+    assert.ok(published.release.sourceSha===historical.sourceSha && same(published,historical) &&
+      published.receiptEntry.sha256===historical.receiptSha256 &&
+      published.release.filesManifestSha256===historical.inventorySha256,'Historical publication evidence differs');
+    await verifyRecoveryOrigin({http,target:historical});
+    await verifyTargetZip(http,historical);
+    return {type:'historical',target:historical};
+  }
+  const binding=archiveBinding(published.release,published.receiptEntry.sha256);
+  const {identity}=await http.publicationArchive(binding,{readZip:true,withIdentity:true});
+  return {type:'signed',binding,identity};
+}
+
+async function verifyTargetZip(http,target) {
+  if(http.verifyArchiveZip){
+    const site=await http.verifyArchiveZip({id:target.assetId,size:target.archiveBytes,sha256:target.archiveSha256});
+    if(site)verifyRecoverySite(target,null,()=>site);
+  } else verifyRecoveryArchive(target,await http.releaseAsset(target.assetId,target.archiveBytes));
+}
+
+async function recoveryArchiveGate(http,config,target) {
+  if(target.id!=='previous-verified'){
+    const fixed=selectRecoveryTarget(target.id);
+    assert.deepEqual(target,fixed,'Pinned recovery target changed');
+    const run=(await http.gh('/actions/runs/'+fixed.runId)).json();
+    assertPublisherRun(run,fixed,config);
+    assert.ok(run.status==='completed' && run.conclusion==='success','Historical recovery Run is unverifiable');
+    await verifyRecoveryOrigin({http,target:fixed});
+    await verifyTargetZip(http,fixed);
+    return {type:'historical',target:fixed};
+  }
+  const {proof,identity}=await http.publicationArchive({runId:target.runId,sourceSha:target.sourceSha,
+    target:{dataRevision:target.dataRevision,outputRevision:target.outputRevision}},{readZip:true,withIdentity:true});
+  assert.ok(identity.releaseId===target.releaseId && identity.tag===target.releaseTag &&
+    identity.zip.id===target.assetId && identity.zip.name===target.assetName &&
+    identity.zip.size===target.archiveBytes && identity.zip.sha256===target.archiveSha256 &&
+    proof.binding.receiptSha256===target.receiptSha256 && proof.binding.inventorySha256===target.inventorySha256 &&
+    proof.binding.fingerprint===target.fingerprint && proof.paths===target.paths,'Recovery archive changed');
+  return {type:'signed',binding:proof.binding,identity};
 }
 
 async function verifyRecoveryOrigin({http,target}) {
@@ -54,4 +128,4 @@ function verifyRecoverySite(target, directory, verify=verifySite) {
   return site;
 }
 
-module.exports={selectRecoveryTarget,recoveryAssetBinding,verifyRecoveryArchive,verifyRecoveryOrigin,verifyRecoverySite};
+module.exports={selectRecoveryTarget,resolveRecoveryTarget,requireRecoveryReady,recoveryArchiveGate,recoveryAssetBinding,verifyRecoveryArchive,verifyRecoveryOrigin,verifyRecoverySite};

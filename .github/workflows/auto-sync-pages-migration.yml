@@ -15,6 +15,7 @@ on:
         options:
           - none
           - pages-44928928159
+          - previous-verified
       recovery_ticket:
         description: One-time approval recorded by the publication coordinator
         type: string
@@ -87,7 +88,7 @@ jobs:
           [[ "$ASSET_ID" =~ ^[1-9][0-9]*$ ]]
           archive="$RUNNER_TEMP/recovery.zip"
           gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" > "$archive"
-          node tools/auto-sync/cli.cjs recovery-archive --target="$RECOVERY_TARGET" --archive="$archive" --out="$RUNNER_TEMP/recovery-archive"
+          node tools/auto-sync/cli.cjs recovery-archive --target="$RECOVERY_TARGET" --failed-run-id="$FAILED_RUN" --archive="$archive" --out="$RUNNER_TEMP/recovery-archive"
           mkdir "$RUNNER_TEMP/pages-recovery"
           unzip -q "$archive" -d "$RUNNER_TEMP/pages-recovery"
       - id: diff
@@ -160,13 +161,14 @@ jobs:
       - name: Read back the exact recovery ZIP before the final check
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
           ASSET_ID: ${{ needs.prepare.outputs.asset_id }}
         run: |
           set -euo pipefail
           [[ "$ASSET_ID" =~ ^[1-9][0-9]*$ ]]
           archive="$RUNNER_TEMP/recovery.zip"
           gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" > "$archive"
-          node tools/auto-sync/cli.cjs recovery-archive --target="$RECOVERY_TARGET" --archive="$archive" --out="$RUNNER_TEMP/recovery-archive"
+          node tools/auto-sync/cli.cjs recovery-archive --target="$RECOVERY_TARGET" --failed-run-id="$FAILED_RUN" --archive="$archive" --out="$RUNNER_TEMP/recovery-archive"
           mkdir "$RUNNER_TEMP/pages-recovery"
           unzip -q "$archive" -d "$RUNNER_TEMP/pages-recovery"
       - id: baseline
@@ -199,13 +201,14 @@ jobs:
         if: steps.deployment.outcome == 'success'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node tools/auto-sync/cli.cjs recovery-verify --target="$RECOVERY_TARGET" --site="$RUNNER_TEMP/pages-recovery" --deployment="$RUNNER_TEMP/recovery-diff/pages-deployment.json" --out="$RUNNER_TEMP/recovery-diff"
+        run: node tools/auto-sync/cli.cjs recovery-verify --target="$RECOVERY_TARGET" --failed-run-id="$FAILED_RUN" --site="$RUNNER_TEMP/pages-recovery" --deployment="$RUNNER_TEMP/recovery-diff/pages-deployment.json" --out="$RUNNER_TEMP/recovery-diff"
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
         if: always()
         with:
           name: sync-recovery-evidence
           path: |
             ${{ runner.temp }}/recovery-diff/pages-deployment.json
+            ${{ runner.temp }}/recovery-diff/pages-preflight.json
             ${{ runner.temp }}/recovery-diff/recovery-verification.json
           retention-days: 90
           if-no-files-found: warn

@@ -150,7 +150,7 @@ test('Pages OFF, wrong archive, or a previous attempt block submission; a lost P
     if(request.method==='POST'){posts++;throw new Error('response lost');}
     return Response.json({value:fixtureOidc('musdb-sync-signing')});
   };
-  const fixture={env:runtime,binding,existing:()=>!!journal,save:(data)=>{journal=data;},fetcher,
+  const fixture={env:runtime,binding,existing:()=>!!journal,save:(data)=>{journal=data;},fetcher,recheck:async()=>{},
     read:{mainSha:async()=>sourceSha,gh:async()=>json({id:11,name:'github-pages',expired:false,size_in_bytes:100,
       workflow_run:{id:runId,head_sha:sourceSha}})}};
   await assert.rejects(submitPages({...fixture,env:{...runtime,MUSDB_PAGES_DEPLOY_ENABLED:'false'}}),/Pages deployment disabled/);
@@ -172,7 +172,7 @@ test(kind+' explicitly submits to its OIDC Environment and records the actual de
   const records=[],poll=['deployment_in_progress','succeed'];
   const oidc=fixtureOidc(environment);
   let posts=0;
-  await submitPages({env:runtime,binding,existing:()=>false,save:record=>records.push(record),sleep:async()=>{},
+  await submitPages({env:runtime,binding,existing:()=>false,save:record=>records.push(record),sleep:async()=>{},recheck:async()=>{},
     fetcher:async(url,request)=>{
       if(request.method!=='POST')return Response.json({value:oidc});
       posts++;

@@ -45,7 +45,8 @@ async function incidentBinding(http, config, failedRunId, failed, target) {
   assert.ok(jobs.get('build')==='success' && ['success','failure'].includes(jobs.get('deploy')) &&
     jobs.get('verify')!=='success','Failed deployment jobs are unconfirmed');
   assert.ok(failed.release.previousVerified?.runId===target.runId &&
-    failed.release.previousVerified.sourceSha===target.sourceSha && same(failed.release.previousVerified,target),
+    failed.release.previousVerified.sourceSha===target.sourceSha && same(failed.release.previousVerified,target) &&
+    (!target.fingerprint || failed.release.previousVerified.fingerprint===target.fingerprint),
   'Failed candidate was not generated from the approved recovery base');
   const files=rowsOf(failed);
   const receiptSha256=files.get(releaseFile)?.sha256;

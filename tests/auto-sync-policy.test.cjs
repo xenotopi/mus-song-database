@@ -134,7 +134,10 @@ test('manual and completion-event workflows preserve the reviewed permission bou
   const approval=publisher.jobs.manual_approval;
   assert.deepEqual(approval.permissions,{});
   assert.equal(approval.environment,'musdb-pages-approval');
-  assert.equal(approval.if,"github.event_name == 'workflow_dispatch' && needs.build.outputs.validated == 'true' && vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true'");
+  assert.equal(approval.if.replace(/\s+/g,' ').trim(),[
+    "github.event_name == 'workflow_dispatch' && needs.build.outputs.validated == 'true' &&",
+    "vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && vars.MUSDB_PUBLICATION_FENCE_ENABLED == 'true'"
+  ].join(' '));
   delete publisher.jobs.manual_approval;
   assert.deepEqual(publisher.jobs.verify.permissions,{actions:'read',contents:'read',pages:'read'});
   delete publisher.jobs.verify.permissions;
@@ -199,10 +202,9 @@ test('manual and completion-event workflows preserve the reviewed permission bou
     "((github.event_name == 'workflow_run' && needs.manual_approval.result == 'skipped') ||",
     " (github.event_name == 'workflow_dispatch' && needs.manual_approval.result == 'success')) &&",
     "vars.MUSDB_AUTO_SYNC_ENABLED == 'true' && vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' &&",
-    "(vars.MUSDB_PUBLICATION_FENCE_ENABLED == 'true' ||",
-    " (github.event_name == 'workflow_dispatch' && inputs.publish == true && vars.MUSDB_LEGACY_MANUAL_ENABLED == 'true' &&",
-    "  vars.MUSDB_EVENT_MONITOR_ENABLED != 'true' && vars.MUSDB_EVENT_PUBLICATION_ENABLED != 'true'))"].join(' ')));
+    "vars.MUSDB_PUBLICATION_FENCE_ENABLED == 'true'"].join(' ')));
   deploy.if=baseline.if;
+  assert.equal(deploy.environment.name,'musdb-sync-signing');
   assert.equal(Object.hasOwn(deploy.environment,'url'),false);
   deploy.environment.url=baseline.environment.url;
   assert.equal(deploy.outputs.fenced,'${{ steps.begin.outputs.allowed }}');
@@ -214,7 +216,7 @@ test('manual and completion-event workflows preserve the reviewed permission bou
   upload.if=baseline.steps.find(step=>step.uses?.startsWith('actions/upload-pages-artifact@')).if;
   const freshness=deploy.steps.find(step=>step.id==='freshness');
   const oldFreshness=baseline.steps.find(step=>step.id==='freshness');
-  assert.equal(freshness.if,"steps.gate.outputs.allowed == 'true' && (steps.fence.outputs.acquired == 'true' || steps.gate.outputs.legacy == 'true')");
+  assert.equal(freshness.if,"steps.gate.outputs.allowed == 'true' && steps.fence.outputs.acquired == 'true'");
   assert.equal(freshness.name,'Recheck the approved package and completion after upload');
   freshness.if=oldFreshness.if;
   freshness.name=oldFreshness.name;
@@ -231,14 +233,13 @@ test('manual and completion-event workflows preserve the reviewed permission bou
   assert.equal(requestUpload.if,'always()');
   assert.match(requestUpload.with.path,/\/pages-deployment\.json$/);
   assert.equal(normalizeCondition(pages.if),normalizeCondition(["vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps.freshness.outputs.allowed == 'true' &&",
-    "(steps.begin.outputs.allowed == 'true' ||",
-    " (github.event_name == 'workflow_dispatch' && inputs.publish == true && steps.gate.outputs.legacy == 'true' && steps.freshness.outputs.legacy == 'true'))"].join(' ')));
+    "steps.fence.outputs.acquired == 'true' && steps.begin.outputs.allowed == 'true'"].join(' ')));
   pages.if=baseline.steps.find(step=>step.id==='pages').if;
   const at=deploy.steps.indexOf(freshness);
   assert.match(deploy.steps[at-2].uses,/^actions\/upload-pages-artifact@/);
   assert.deepEqual(deploy.steps.splice(at-1,1)[0],{
     id:'fence',name:'Acquire the publication fence shared with management updates',
-    if:"steps.gate.outputs.allowed == 'true' && steps.gate.outputs.legacy == 'false'",env:fenceEnv,run:'node tools/auto-sync/publication-fence.cjs acquire'
+    if:"steps.gate.outputs.allowed == 'true'",env:fenceEnv,run:'node tools/auto-sync/publication-fence.cjs acquire'
   });
   assert.deepEqual(deploy.steps.splice(at,1)[0],{
     id:'begin',name:'Persist that a Pages request may be issued',
@@ -281,7 +282,7 @@ test('a single explicit Pages switch stops manual, automatic and recovery reques
   assert.match(recovery.slice(recovery.indexOf('  deploy:')),/inputs\.recovery_ticket != ''/);
   assert.match(recovery,/if: vars\.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps\.baseline\.outputs\.allowed == 'true' && steps\.recovery\.outputs\.allowed == 'true'/);
   assert.match(publisher.slice(publisher.indexOf('  deploy:')),switchCheck);
-  assert.match(publisher,/vars\.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps\.freshness\.outputs\.allowed == 'true' &&\s+\(steps\.begin\.outputs\.allowed == 'true' \|\|/);
+  assert.match(publisher,/vars\.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps\.freshness\.outputs\.allowed == 'true' &&\s+steps\.fence\.outputs\.acquired == 'true' && steps\.begin\.outputs\.allowed == 'true'/);
   const env={MUSDB_PUBLICATION_FENCE_ENABLED:'true',MUSDB_EVENT_PUBLICATION_ENABLED:'true',MUSDB_RUN_REF_PROTECTED:'true',
     GITHUB_REPOSITORY:config.repository,GITHUB_REPOSITORY_ID:config.signedReadiness.repositoryId,GITHUB_REF:'refs/heads/main',
     GITHUB_ACTOR_ID:'101',MUSDB_EVENT_ACTOR_ID:'101',

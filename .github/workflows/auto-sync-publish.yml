@@ -178,7 +178,9 @@ jobs:
           retention-days: 14
   manual_approval:
     needs: build
-    if: github.event_name == 'workflow_dispatch' && needs.build.outputs.validated == 'true' && vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true'
+    if: >-
+      github.event_name == 'workflow_dispatch' && needs.build.outputs.validated == 'true' &&
+      vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && vars.MUSDB_PUBLICATION_FENCE_ENABLED == 'true'
     runs-on: ubuntu-24.04
     permissions: {}
     environment: musdb-pages-approval
@@ -191,9 +193,7 @@ jobs:
       ((github.event_name == 'workflow_run' && needs.manual_approval.result == 'skipped') ||
        (github.event_name == 'workflow_dispatch' && needs.manual_approval.result == 'success')) &&
       vars.MUSDB_AUTO_SYNC_ENABLED == 'true' && vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' &&
-      (vars.MUSDB_PUBLICATION_FENCE_ENABLED == 'true' ||
-       (github.event_name == 'workflow_dispatch' && inputs.publish == true && vars.MUSDB_LEGACY_MANUAL_ENABLED == 'true' &&
-        vars.MUSDB_EVENT_MONITOR_ENABLED != 'true' && vars.MUSDB_EVENT_PUBLICATION_ENABLED != 'true'))
+      vars.MUSDB_PUBLICATION_FENCE_ENABLED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -241,13 +241,13 @@ jobs:
           path: ${{ runner.temp }}/site
       - id: fence
         name: Acquire the publication fence shared with management updates
-        if: steps.gate.outputs.allowed == 'true' && steps.gate.outputs.legacy == 'false'
+        if: steps.gate.outputs.allowed == 'true'
         env:
           MUSDB_DIRECT_FENCE_KEY: ${{ github.event_name == 'workflow_run' && secrets.MUSDB_DIRECT_AUTO_KEY || github.event_name == 'workflow_dispatch' && secrets.MUSDB_DIRECT_MANUAL_KEY || '' }}
         run: node tools/auto-sync/publication-fence.cjs acquire
       - id: freshness
         name: Recheck the approved package and completion after upload
-        if: steps.gate.outputs.allowed == 'true' && (steps.fence.outputs.acquired == 'true' || steps.gate.outputs.legacy == 'true')
+        if: steps.gate.outputs.allowed == 'true' && steps.fence.outputs.acquired == 'true'
         env:
           MUSDB_SYNC_SIGNING_ENABLED: ${{ vars.MUSDB_SYNC_SIGNING_ENABLED }}
           MUSDB_SYNC_SIGNING_KID: ${{ vars.MUSDB_SYNC_SIGNING_KID }}
@@ -264,8 +264,7 @@ jobs:
       - id: pages
         if: >-
           vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps.freshness.outputs.allowed == 'true' &&
-          (steps.begin.outputs.allowed == 'true' ||
-           (github.event_name == 'workflow_dispatch' && inputs.publish == true && steps.gate.outputs.legacy == 'true' && steps.freshness.outputs.legacy == 'true'))
+          steps.fence.outputs.acquired == 'true' && steps.begin.outputs.allowed == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           MUSDB_PAGES_ARTIFACT_ID: ${{ steps.pages_archive.outputs.artifact_id }}

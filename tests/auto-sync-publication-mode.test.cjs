@@ -90,6 +90,10 @@ test('OFF stops predeploy and recovery before reading a bundle or making a netwo
     assert.equal(run.status,1);
     assert.match(run.stderr,/Pages deployment disabled/);
   }
+  const legacy=spawnSync(process.execPath,['--require',denyNetwork,cli,'predeploy','--out='+path.join(dir,'legacy')],{
+    encoding:'utf8',env:{...process.env,...env,MUSDB_AUTO_SYNC_ENABLED:'true',MUSDB_PAGES_DEPLOY_ENABLED:'true',MUSDB_PUBLICATION_FENCE_ENABLED:'false'}});
+  assert.equal(legacy.status,1);
+  assert.match(legacy.stderr,/Publication fence is required for Pages/);
   const run=spawnSync(process.execPath,['--require',denyNetwork,cli,'recovery-diff','--target=pages-44928928159','--site='+dir,'--out='+path.join(dir,'unverified')],{
     encoding:'utf8',env:{...process.env,MUSDB_PAGES_DEPLOY_ENABLED:'true'}});
   assert.equal(run.status,1);
@@ -105,6 +109,7 @@ test('recovery requires a failed-run diff and both approvals ahead of Pages',()=
   assert.match(workflow,/if: vars\.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps\.baseline\.outputs\.allowed == 'true' && steps\.recovery\.outputs\.allowed == 'true'\s+env:/);
   assert.match(workflow,/needs: \[prepare, approve\]/);
   assert.match(workflow,/environment: musdb-pages-approval/);
+  assert.match(workflow.slice(workflow.indexOf('  deploy:')),/environment:\s+name: github-pages/);
   assert.match(workflow,/run: node tools\/auto-sync\/pages-request\.cjs/);
   const code=fs.readFileSync(cli,'utf8');
   assert.match(code,/const \{diff,request,approval\}=await recoveryPackage\(true\);\s+assert\.equal\(diff\.status,'PASS'.*\);\s+await verifyApproval\(http,approval\);/);

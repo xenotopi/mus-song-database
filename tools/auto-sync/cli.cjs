@@ -293,7 +293,10 @@ async function build(){const p=await validatePlan(plan());assert.equal(config.en
   await verifyRestoredSite(http,config,previous,target,recovery.diff.removed);
   save('recovery-verification.json',{...deployment,verification:'VERIFIED',leaseRelease:'operator-review-required'});
  }
- else if(command==='predeploy'){requirePagesDeployment(process.env);const p=await validatePlan(plan()),v=site.verifySite(path.resolve(options.site)),b=read(path.resolve(options.build));assert.equal(b.status,'PASS');assert.equal(v.release.planId,p.planId);assert.equal(v.release.sourceImageSha256,p.sourceImageSha256);assert.equal(v.release.runId,Number(process.env.GITHUB_RUN_ID));assert.deepEqual(v.release,b.release);
+ else if(command==='predeploy'){
+  requirePagesDeployment(process.env);
+  assert.equal(process.env.MUSDB_PUBLICATION_FENCE_ENABLED,'true','Publication fence is required for Pages');
+  const p=await validatePlan(plan()),v=site.verifySite(path.resolve(options.site)),b=read(path.resolve(options.build));assert.equal(b.status,'PASS');assert.equal(v.release.planId,p.planId);assert.equal(v.release.sourceImageSha256,p.sourceImageSha256);assert.equal(v.release.runId,Number(process.env.GITHUB_RUN_ID));assert.deepEqual(v.release,b.release);
   const settings=(await http.gh('/pages')).json();
   assert.ok(settings.build_type==='workflow' && settings.cname===new URL(config.siteUrl).hostname && settings.https_enforced===true,
     'Pages source, domain or HTTPS setting changed');
@@ -307,7 +310,7 @@ async function build(){const p=await validatePlan(plan());assert.equal(config.en
   if(!automatic())await verifyApproval(http,deployApproval(request));
   await guard(p,b.checks,publicationDiff.baseline);
   save('pages-binding.json',request);
-  state='deploying';status();output('legacy',String(Object.hasOwn(p,'publishedSnapshot')));output('allowed','true');console.log('DEPLOY_GATE_PASS');}
+  state='deploying';status();output('allowed','true');console.log('DEPLOY_GATE_PASS');}
  else if(command==='verify'){
   const p=await validatePlan(plan()),directory=path.resolve(options.site),local=site.verifySite(directory);
   const binding=requestBinding('publish',local);

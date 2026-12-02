@@ -139,6 +139,8 @@ test('recovery approval binds Asset, failed deployment ID, ticket hash and recov
   }
 });
 
+const fixtureOidc = environment => 'aaa.'+Buffer.from(JSON.stringify({environment})).toString('base64url')+'.ccc';
+
 test('Pages OFF, wrong archive, or a previous attempt block submission; a lost POST is never resent',async()=>{
   const binding={kind:'publish',runId,sourceSha,target,receiptSha256:hash('a'),inventorySha256:hash('b')};
   const runtime={...env,MUSDB_PAGES_DEPLOY_ENABLED:'true',MUSDB_PAGES_ARTIFACT_ID:'11',GITHUB_TOKEN:'fixture',
@@ -146,7 +148,7 @@ test('Pages OFF, wrong archive, or a previous attempt block submission; a lost P
   let journal,posts=0;
   const fetcher=async(_url,request)=>{
     if(request.method==='POST'){posts++;throw new Error('response lost');}
-    return Response.json({value:'aaa.bbb.ccc'});
+    return Response.json({value:fixtureOidc('musdb-sync-signing')});
   };
   const fixture={env:runtime,binding,existing:()=>!!journal,save:(data)=>{journal=data;},fetcher,
     read:{mainSha:async()=>sourceSha,gh:async()=>json({id:11,name:'github-pages',expired:false,size_in_bytes:100,
@@ -160,18 +162,22 @@ test('Pages OFF, wrong archive, or a previous attempt block submission; a lost P
   assert.equal(posts,1);
 });
 
-test('the Pages request records the actual deployment ID before waiting for confirmed success',async()=>{
-  const binding={kind:'publish',runId,sourceSha,target,receiptSha256:hash('a'),inventorySha256:hash('b')};
+for(const [kind,environment] of [['publish','musdb-sync-signing'],['recovery','github-pages']])
+test(kind+' explicitly submits to its OIDC Environment and records the actual deployment ID',async()=>{
+  const binding={kind,runId,sourceSha,target,receiptSha256:hash('a'),inventorySha256:hash('b')};
+  const workflow=kind==='recovery'?'.github/workflows/auto-sync-pages-migration.yml':config.publishWorkflowPath;
   const runtime={...env,MUSDB_PAGES_DEPLOY_ENABLED:'true',MUSDB_PAGES_ARTIFACT_ID:'11',GITHUB_TOKEN:'fixture',
+    GITHUB_WORKFLOW_REF:config.repository+'/'+workflow+'@refs/heads/main',
     ACTIONS_ID_TOKEN_REQUEST_TOKEN:'fixture',ACTIONS_ID_TOKEN_REQUEST_URL:'https://pipelines.actions.githubusercontent.com/token'};
   const records=[],poll=['deployment_in_progress','succeed'];
+  const oidc=fixtureOidc(environment);
   let posts=0;
   await submitPages({env:runtime,binding,existing:()=>false,save:record=>records.push(record),sleep:async()=>{},
     fetcher:async(url,request)=>{
-      if(request.method!=='POST')return Response.json({value:'aaa.bbb.ccc'});
+      if(request.method!=='POST')return Response.json({value:oidc});
       posts++;
       assert.ok(String(url).endsWith('/pages/deployments'));
-      assert.deepEqual(JSON.parse(request.body),{artifact_id:11,pages_build_version:sourceSha,oidc_token:'aaa.bbb.ccc'});
+      assert.deepEqual(JSON.parse(request.body),{artifact_id:11,environment,pages_build_version:sourceSha,oidc_token:oidc});
       assert.equal(records.at(-1).status,'REQUEST_UNCONFIRMED');
       return Response.json({id:'deployment-42'});
     },
@@ -185,7 +191,23 @@ test('the Pages request records the actual deployment ID before waiting for conf
   });
   assert.equal(posts,1);
   assert.equal(records.at(-1).status,'succeed');
-  assert.ok(!JSON.stringify(records).includes('aaa.bbb.ccc'));
+  assert.ok(!JSON.stringify(records).includes(oidc));
+});
+
+test('missing, malformed or conflicting OIDC Environment stops before Pages POST or the submission journal',async()=>{
+  const binding={kind:'publish',runId,sourceSha,target,receiptSha256:hash('a'),inventorySha256:hash('b')};
+  const runtime={...env,MUSDB_PAGES_DEPLOY_ENABLED:'true',MUSDB_PAGES_ARTIFACT_ID:'11',GITHUB_TOKEN:'fixture',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN:'fixture',ACTIONS_ID_TOKEN_REQUEST_URL:'https://pipelines.actions.githubusercontent.com/token'};
+  for(const value of [fixtureOidc(undefined),fixtureOidc('github-pages'),'aaa.bbb.ccc']){
+    const fixture={env:runtime,binding,existing:()=>false,save:()=>assert.fail('Unexpected journal'),
+      fetcher:async(_url,request)=>{
+        assert.notEqual(request.method,'POST');
+        return Response.json({value});
+      },
+      read:{mainSha:async()=>assert.fail('Unexpected submission precheck'),gh:async()=>json({id:11,name:'github-pages',
+        expired:false,size_in_bytes:100,workflow_run:{id:runId,head_sha:sourceSha}})}};
+    await assert.rejects(submitPages(fixture),/OIDC (Environment|token claims invalid)/);
+  }
 });
 
 test('operator cannot clear a deploying lease using an unrelated Pages ID or an unknown Pages result',async()=>{

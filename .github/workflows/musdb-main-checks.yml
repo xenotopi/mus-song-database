@@ -31,3 +31,13 @@ jobs:
           tests/auto-sync-publication-diff.test.cjs
           tests/auto-sync-publication-mode.test.cjs
           tests/auto-sync-recovery-target.test.cjs
+      - run: npm ci --prefix tests --ignore-scripts
+      - name: Run offline publication safety contracts
+        env:
+          AUTO_SYNC_NETWORK_MODE: offline
+          AUTO_SYNC_NETWORK_ENFORCE: '1'
+          NODE_OPTIONS: --require ./tools/ci/read-only-network.cjs
+        run: >-
+          node --test --test-concurrency=1
+          tests/auto-sync-policy.test.cjs
+          tests/auto-sync-pages-safety.test.cjs

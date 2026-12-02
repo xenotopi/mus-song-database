@@ -84,25 +84,33 @@ test('OFF stops predeploy and recovery before reading a bundle or making a netwo
   const dir=f.folder(t),denyNetwork=path.join(dir,'deny-network.cjs');
   fs.writeFileSync(denyNetwork,"global.fetch=()=>{process.exit(49);};\n");
   for(const value of [undefined,'false','TRUE']) assert.throws(()=>requirePagesDeployment({MUSDB_PAGES_DEPLOY_ENABLED:value}),/Pages deployment disabled/);
-  for(const command of ['predeploy','recovery-select','recovery-archive','recovery-diff','recheck-recovery']){
+  for(const command of ['predeploy','recovery-select','recovery-archive','recovery-diff','recheck-recovery','recovery-verify']){
     const run=spawnSync(process.execPath,['--require',denyNetwork,cli,command,'--out='+path.join(dir,command)],{
       encoding:'utf8',env:{...process.env,MUSDB_AUTO_SYNC_ENABLED:'true',MUSDB_PAGES_DEPLOY_ENABLED:'false'}});
     assert.equal(run.status,1);
     assert.match(run.stderr,/Pages deployment disabled/);
   }
+  const legacy=spawnSync(process.execPath,['--require',denyNetwork,cli,'predeploy','--out='+path.join(dir,'legacy')],{
+    encoding:'utf8',env:{...process.env,...env,MUSDB_AUTO_SYNC_ENABLED:'true',MUSDB_PAGES_DEPLOY_ENABLED:'true',MUSDB_PUBLICATION_FENCE_ENABLED:'false'}});
+  assert.equal(legacy.status,1);
+  assert.match(legacy.stderr,/Publication fence is required for Pages/);
   const run=spawnSync(process.execPath,['--require',denyNetwork,cli,'recovery-diff','--target=pages-44928928159','--site='+dir,'--out='+path.join(dir,'unverified')],{
     encoding:'utf8',env:{...process.env,MUSDB_PAGES_DEPLOY_ENABLED:'true'}});
   assert.equal(run.status,1);
   assert.match(run.stderr,/no verified publication receipt or inventory/);
 });
 
-test('legacy recovery keeps both the publication diff and one-time approval ahead of Pages',()=>{
+test('recovery requires a failed-run diff and both approvals ahead of Pages',()=>{
   const workflow=fs.readFileSync(path.join(root,'.github/workflows/auto-sync-pages-migration.yml'),'utf8');
   assert.match(workflow,/inputs\.deploy == true && inputs\.recovery_target != 'none' && inputs\.recovery_ticket != ''/);
   assert.match(workflow,/if: vars\.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps\.diff\.outputs\.allowed == 'true'/);
   assert.match(workflow,/needs\.prepare\.outputs\.allowed == 'true' && inputs\.deploy == true && inputs\.recovery_target != 'none' &&\s+inputs\.recovery_ticket != ''/);
   assert.match(workflow,/run: node tools\/auto-sync\/publication-fence\.cjs baseline-begin/);
-  assert.match(workflow,/if: vars\.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps\.baseline\.outputs\.allowed == 'true' && steps\.recovery\.outputs\.allowed == 'true'\s+uses: actions\/deploy-pages@/);
+  assert.match(workflow,/if: vars\.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps\.baseline\.outputs\.allowed == 'true' && steps\.recovery\.outputs\.allowed == 'true'\s+env:/);
+  assert.match(workflow,/needs: \[prepare, approve\]/);
+  assert.match(workflow,/environment: musdb-pages-approval/);
+  assert.match(workflow.slice(workflow.indexOf('  deploy:')),/environment:\s+name: github-pages/);
+  assert.match(workflow,/run: node tools\/auto-sync\/pages-request\.cjs/);
   const code=fs.readFileSync(cli,'utf8');
-  assert.match(code,/const diff=await auditPublicationDiff\(\{published,verified,directory\}\);\s+if\(diff\.status==='NO_OP'\)\{/);
+  assert.match(code,/const \{diff,request,approval\}=await recoveryPackage\(true\);\s+assert\.equal\(diff\.status,'PASS'.*\);\s+await verifyApproval\(http,approval\);/);
 });

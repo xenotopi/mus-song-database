@@ -6,6 +6,9 @@ const {publicationFence}=require('./publication-fence.cjs');
 const {fileEntry,loadPublishedBaseline,comparePublication,trackedSourceMatches}=require('./publication-diff.cjs');
 const {bindPublicationSource,confirmPublishedSnapshot,requirePagesDeployment,validatePublicationSource}=require('./publication-mode.cjs');
 const {selectRecoveryTarget,recoveryAssetBinding,verifyRecoveryArchive,verifyRecoveryOrigin,verifyRecoverySite}=require('./recovery-target.cjs');
+const {assertOwnerDispatch,approvalBinding,approvalComment,verifyApproval}=require('./publication-approval.cjs');
+const {pagesStatus,validatePagesEvidence}=require('./pages-evidence.cjs');
+const {verifyRecoveryDiff,verifyRestoredSite}=require('./recovery-diff.cjs');
 const root=path.resolve(__dirname,'../..'),config=require('./config.json'),command=process.argv[2],options=Object.fromEntries(process.argv.slice(3).map(a=>{assert.match(a,/^--[a-z-]+=.+$/);const i=a.indexOf('=');return[a.slice(2,i),a.slice(i+1)];}));
 const out=path.resolve(options.out||process.env.RUNNER_TEMP&&path.join(process.env.RUNNER_TEMP,'musdb-sync')||path.join(root,'../sync-local-output'));fs.mkdirSync(out,{recursive:true});const records=[],signedChecks=[];
 const signingKey=process.env.MUSDB_SYNC_SIGNING_KEY;
@@ -27,6 +30,42 @@ async function freshPlan(plan,phase){
  return observed;
 }
 const automatic=()=>process.env.GITHUB_EVENT_NAME==='workflow_run';
+const recoveryWorkflow='.github/workflows/auto-sync-pages-migration.yml';
+function requestBinding(kind,verified){
+  const run=runInfo();
+  return {kind,runId:run.runId,sourceSha:run.sha,target:policy.revisions(verified.release),
+    receiptSha256:verified.rows.find(row=>row.path==='data/sync-release.json').sha256,
+    inventorySha256:verified.release.filesManifestSha256};
+}
+function deployApproval(binding,incident){
+  return approvalBinding({...binding,env:process.env,path:binding.kind==='recovery'?recoveryWorkflow:config.publishWorkflowPath,incident});
+}
+function issueApproval(approval){
+  save('publication-approval.json',approval);
+  if(process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+    '## Pages approval\n\nReview the bound Run, source, Revisions and package digests below. Enter the exact comment in the approval environment.\n\n`'+
+    approvalComment(approval)+'`\n\n```json\n'+JSON.stringify(approval,null,2)+'\n```\n');
+}
+async function recoveryPackage(checkBytes){
+  requirePagesDeployment(process.env);
+  const directory=path.resolve(options.site);
+  for(const name of ['data/sync-release.json','data/sync-files.json']){
+    assert.ok(fs.existsSync(path.join(directory,name)),'Recovery bundle has no verified publication receipt or inventory');
+  }
+  await requireRecoveryContext();
+  const target=selectRecoveryTarget(options.target);
+  await verifyRecoveryOrigin({http,target});
+  const previous=verifyRecoverySite(target,directory);
+  const failed=site.verifySite(path.resolve(options.failed));
+  const diff=await verifyRecoveryDiff({http,config,previous,failed,failedRunId:Number(options['failed-run-id']),target,checkBytes});
+  if(diff.status==='NO_OP')return {diff};
+  const request=requestBinding('recovery',previous);
+  const ticket=process.env.MUSDB_BASELINE_RECOVERY_TICKET;
+  assert.match(ticket??'',/^[a-f0-9]{32}$/,'Missing one-time recovery ticket');
+  const approval=deployApproval(request,{...diff.incident,targetId:target.id,
+    asset:recoveryAssetBinding(target),diffSha256:policy.sha(JSON.stringify(diff.diff)),ticketSha256:policy.sha(ticket)});
+  return {diff,request,approval};
+}
 function eventConfig(){return {...config,repositoryId:Number(config.signedReadiness.repositoryId),monitorWorkflowId:425885956,
   trustedDispatchActorId:Number(process.env.MUSDB_EVENT_ACTOR_ID)};}
 function automaticContext(mainSha){return {config:eventConfig(),mainSha,enabled:process.env.MUSDB_EVENT_PUBLICATION_ENABLED==='true',
@@ -48,6 +87,7 @@ function noticeInput(retryFailedRunId){
   return completionNotice(notice);
 }
 async function validatePlan(p,{candidate=false}={}) {
+  if(process.env.GITHUB_EVENT_NAME==='workflow_dispatch')assertOwnerDispatch(process.env,config.publishWorkflowPath);
   const {planId,...fields}=p;
   assert.equal(policy.sha(JSON.stringify(fields)),planId,'Plan hash mismatch');
   assert.equal(p.schemaVersion,1);
@@ -79,13 +119,7 @@ function confirmDiffBaseline(published,expected){
 async function requireRecoveryContext(){
   requirePagesDeployment(process.env);
   const env=process.env;
-  assert.equal(env.GITHUB_EVENT_NAME,'workflow_dispatch');
-  assert.equal(env.GITHUB_REPOSITORY,config.repository);
-  assert.equal(env.GITHUB_REPOSITORY_ID,config.signedReadiness.repositoryId);
-  assert.equal(env.GITHUB_REF,'refs/heads/'+config.branch);
-  assert.equal(env.MUSDB_RUN_REF_PROTECTED,'true');
-  assert.equal(env.GITHUB_RUN_ATTEMPT,'1');
-  assert.equal(env.GITHUB_WORKFLOW_REF,config.repository+'/.github/workflows/auto-sync-pages-migration.yml@'+env.GITHUB_REF);
+  assertOwnerDispatch(env,recoveryWorkflow);
   const sourceSha=git('rev-parse','HEAD');
   assert.equal(env.GITHUB_SHA,sourceSha,'Recovery workflow checkout changed');
   assert.equal(await http.mainSha(),sourceSha,'Recovery workflow source no longer latest main');
@@ -143,7 +177,9 @@ async function build(){const p=await validatePlan(plan());assert.equal(config.en
  const browser=await require('../ci/event-browser-qa.cjs').run({root,out});assert.equal(browser.pass,4);assert.equal(browser.fail,0);assert.equal(fingerprint(),p.fingerprint,'Unexpected source mutation');await freshPlan(p,'build-end');const checks={capture:'PASS',validator:'PASS',integrity:'PASS',provenance:'VERIFIED',bindings:'PASS',derived:'PASS',privacy:'PASS',regressions:'PASS',browser:'PASS'};const destination=path.join(out,'site');const packaged=site.buildSite({root,destination,plan:p,checks,...runInfo(),previousPublished:initial.published?.verified?initial.published:initial.published?.lastVerified});const verifiedSite=site.verifySite(destination);
  const publicationDiff=await auditPublicationDiff({published:initial.published,verified:verifiedSite,directory:destination,verifiedDerived});
  if(publicationDiff.status==='NO_OP'){state='published';status({decision:'NO_OP',reason:'NO_PUBLIC_PAYLOAD_DIFF'});output('validated','false');return;}
- save('build.json',{status:'PASS',plan:p,checks,bindings,validator,browser,capture:231,switchCapture:0,release:packaged.release,files:packaged.files.length,publicationDiff,verifiedDerived});state='validated';status();output('site',destination);output('validated','true');
+ save('build.json',{status:'PASS',plan:p,checks,bindings,validator,browser,capture:231,switchCapture:0,release:packaged.release,files:packaged.files.length,publicationDiff,verifiedDerived});
+ if(!automatic()&&process.env.MUSDB_PAGES_DEPLOY_ENABLED==='true')issueApproval(deployApproval(requestBinding('publish',site.verifySite(destination))));
+ state='validated';status();output('site',destination);output('validated','true');
 }
 (async()=>{status();
  if(['monitor','validate-monitor','validate-plan','authorize-plan','build','predeploy','verify'].includes(command)&&
@@ -163,6 +199,7 @@ async function build(){const p=await validatePlan(plan());assert.equal(config.en
    state=p.decision==='NO_OP'?'published':'waiting';status({decision:p.decision,reason:p.reason});output('decision',p.decision);
  }
  else if(command==='validate-monitor'){
+   if(process.env.GITHUB_EVENT_NAME==='workflow_dispatch')assertOwnerDispatch(process.env,config.publishWorkflowPath);
    const id=Number(options['run-id']);assert.ok(Number.isSafeInteger(id)&&id>0);
    const r=(await http.gh('/actions/runs/'+id)).json();assert.equal(r.id,id);validateMonitorRun(r,config);
    const mainSha=await http.mainSha();
@@ -212,7 +249,15 @@ async function build(){const p=await validatePlan(plan());assert.equal(config.en
   const binding=recoveryAssetBinding(target);
   await requireRecoveryContext();
   await verifyRecoveryOrigin({http,target});
+  assert.match(options['failed-run-id']??'',/^[1-9]\d*$/,'Missing failed publisher run');
+  const run=(await http.gh('/actions/runs/'+options['failed-run-id'])).json();
+  assert.ok(String(run.id)===options['failed-run-id']&&run.path===config.publishWorkflowPath&&run.workflow_id===config.publishWorkflowId&&
+    run.head_branch===config.branch&&run.run_attempt===1&&run.conclusion==='failure'&&run.status==='completed',
+    'Unconfirmed failed publisher run');
+  output('failed_run_id',run.id);
   output('asset_id',binding.assetId);
+  output('release_id',binding.releaseId);
+  output('target_sha256',target.targetSha256);
  }
  else if(command==='recovery-archive'){
   requirePagesDeployment(process.env);
@@ -220,49 +265,83 @@ async function build(){const p=await validatePlan(plan());assert.equal(config.en
   verifyRecoveryArchive(target,fs.readFileSync(path.resolve(options.archive)));
  }
  else if(command==='recovery-diff'){
-  requirePagesDeployment(process.env);
-  const target=selectRecoveryTarget(options.target);
-  const directory=path.resolve(options.site);
-  for(const name of ['data/sync-release.json','data/sync-files.json']){
-    assert.ok(fs.existsSync(path.join(directory,name)),'Recovery bundle has no verified publication receipt or inventory');
-  }
-  const verified=verifyRecoverySite(target,directory);
-  const binding=recoveryAssetBinding(target);
-  await requireRecoveryContext();
-  const published=await http.published();
-  const diff=await auditPublicationDiff({published,verified,directory});
+  const {diff,approval}=await recoveryPackage(false);
   if(diff.status==='NO_OP'){
     state='published';status({decision:'NO_OP',reason:'Selected recovery content is already verified'});
     output('allowed','false');return;
   }
-  assert.equal(diff.status,'PASS');
-  output('run_id',diff.baseline.runId);output('receipt_sha256',diff.baseline.receiptSha256);
-  output('inventory_sha256',diff.baseline.filesManifestSha256);output('target_sha256',target.targetSha256);
-  output('release_id',binding.releaseId);output('asset_id',binding.assetId);output('allowed','true');
+  issueApproval(approval);
+  save('recovery-diff.json',diff);
+  output('allowed','true');
  }
  else if(command==='recheck-recovery'){
-  requirePagesDeployment(process.env);
-  const target=selectRecoveryTarget(options.target);
-  const binding=recoveryAssetBinding(target);
-  assert.equal(options['release-id'],String(binding.releaseId),'Recovery Release changed after preparation');
-  assert.equal(options['asset-id'],String(binding.assetId),'Recovery Asset changed after preparation');
-  await requireRecoveryContext();
-  assert.equal(options['target-sha256'],target.targetSha256,'Recovery target changed after preparation');
-  await verifyRecoveryOrigin({http,target});
-  const baseline={runId:Number(options['run-id']),receiptSha256:options['receipt-sha256'],filesManifestSha256:options['inventory-sha256']};
-  assert.ok(Number.isSafeInteger(baseline.runId)&&baseline.runId>0);
-  for(const hash of [baseline.receiptSha256,baseline.filesManifestSha256])assert.match(hash,/^[a-f0-9]{64}$/);
-  confirmDiffBaseline(await http.published(),baseline);output('allowed','true');
+  const {diff,request,approval}=await recoveryPackage(true);
+  assert.equal(diff.status,'PASS','Recovery target is already live');
+  await verifyApproval(http,approval);
+  save('pages-binding.json',request);
+  save('recovery-diff.json',diff);
+  output('allowed','true');
  }
- else if(command==='predeploy'){requirePagesDeployment(process.env);const p=await validatePlan(plan()),v=site.verifySite(path.resolve(options.site)),b=read(path.resolve(options.build));assert.equal(b.status,'PASS');assert.equal(v.release.planId,p.planId);assert.equal(v.release.sourceImageSha256,p.sourceImageSha256);assert.equal(v.release.runId,Number(process.env.GITHUB_RUN_ID));assert.deepEqual(v.release,b.release);const settings=(await http.gh('/pages')).json();assert.equal(settings.build_type,'workflow','Pages source must be deliberately switched before activation');
+ else if(command==='recovery-verify'){
+  await requireRecoveryContext();
+  const target=selectRecoveryTarget(options.target), previous=verifyRecoverySite(target,path.resolve(options.site));
+  const deployment=validatePagesEvidence(read(path.resolve(options.deployment)),requestBinding('recovery',previous));
+  assert.equal(deployment.status,'succeed','Recovery Pages submission not successful');
+  assert.equal(await pagesStatus(http,deployment.deploymentId),'succeed','Recovery Pages status unknown');
+  const recovery=read(path.join(out,'recovery-diff.json'));
+  assert.equal(recovery.status,'PASS','Missing verified recovery difference');
+  await verifyRestoredSite(http,config,previous,target,recovery.diff.removed);
+  save('recovery-verification.json',{...deployment,verification:'VERIFIED',leaseRelease:'operator-review-required'});
+ }
+ else if(command==='predeploy'){
+  requirePagesDeployment(process.env);
+  assert.equal(process.env.MUSDB_PUBLICATION_FENCE_ENABLED,'true','Publication fence is required for Pages');
+  const p=await validatePlan(plan()),v=site.verifySite(path.resolve(options.site)),b=read(path.resolve(options.build));assert.equal(b.status,'PASS');assert.equal(v.release.planId,p.planId);assert.equal(v.release.sourceImageSha256,p.sourceImageSha256);assert.equal(v.release.runId,Number(process.env.GITHUB_RUN_ID));assert.deepEqual(v.release,b.release);
+  const settings=(await http.gh('/pages')).json();
+  assert.ok(settings.build_type==='workflow' && settings.cname===new URL(config.siteUrl).hostname && settings.https_enforced===true,
+    'Pages source, domain or HTTPS setting changed');
   assert.equal(b.publicationDiff?.status,'PASS','A build-time publication diff is required');
   const published=await http.published();
   confirmDiffBaseline(published,b.publicationDiff.baseline);
   const publicationDiff=await auditPublicationDiff({published,verified:v,directory:path.resolve(options.site),verifiedDerived:b.verifiedDerived});
   assert.equal(publicationDiff.status,'PASS','No public payload change to deploy');
   assert.deepEqual(publicationDiff,b.publicationDiff,'Publication diff changed after the build');
-  await guard(p,b.checks,publicationDiff.baseline);state='deploying';status();output('legacy',String(Object.hasOwn(p,'publishedSnapshot')));output('allowed','true');console.log('DEPLOY_GATE_PASS');}
- else if(command==='verify'){const p=await validatePlan(plan()),local=site.verifySite(path.resolve(options.site)),release=(await http.get(new URL('data/sync-release.json',config.siteUrl))).json(),current=(await http.get(new URL('data/current.json',config.siteUrl))).json(),manifest=(await http.get(new URL('data/snapshots/'+p.target.outputRevision+'/manifest.json',config.siteUrl))).bytes,remoteFiles=(await http.get(new URL('data/sync-files.json',config.siteUrl))).bytes;assert.deepEqual(release,local.release);assert.equal(policy.sha(remoteFiles),release.filesManifestSha256);const rows=JSON.parse(remoteFiles).files,paths=['index.html','event.html','member-analytics.html','song/S001.html','release/R0036.html','assets/js/common.js','data/song-youtube.json'];const events=Object.keys(read(path.join(path.resolve(options.site),'data/snapshots',p.target.outputRevision,'manifest.json')).hashes.events).slice(-2);paths.push(...events.map(id=>'data/snapshots/'+p.target.outputRevision+'/events/'+id+'.json'));paths.push(...require('./public-card-tools.json'));for(const name of paths){const expected=rows.find(r=>r.path===name);assert.ok(expected,name);const b=(await http.get(new URL(name,config.siteUrl),{maxBytes:16*1024*1024})).bytes;assert.equal(b.length,expected.bytes);assert.equal(policy.sha(b),expected.sha256,'Public bytes mismatch '+name);}const fresh=await freshPlan(p,'post-deploy');const verified=policy.verifiedDeployment({plan:p,release,current,manifestBytes:manifest,expectedManifestSha:release.snapshotManifestSha256,deployConclusion:process.env.PAGES_DEPLOY_CONCLUSION,latest:fresh.latest,readiness:fresh.readiness,fingerprint:fresh.fingerprint});assert.equal(p.sourceSha,await http.mainSha());state='published';status({verification:verified});save('verification.json',{status:'VERIFIED',runId:Number(process.env.GITHUB_RUN_ID),checks:paths.length+4,target:p.target,at:new Date().toISOString()});console.log('PAGES_AND_HTTP_VERIFIED');}
+  const request=requestBinding('publish',v);
+  if(!automatic())await verifyApproval(http,deployApproval(request));
+  await guard(p,b.checks,publicationDiff.baseline);
+  save('pages-binding.json',request);
+  state='deploying';status();output('allowed','true');console.log('DEPLOY_GATE_PASS');}
+ else if(command==='verify'){
+  const p=await validatePlan(plan()),directory=path.resolve(options.site),local=site.verifySite(directory);
+  const binding=requestBinding('publish',local);
+  const evidence=validatePagesEvidence(read(path.resolve(options.deployment)),binding);
+  assert.equal(evidence.status,'succeed','Pages submission was not verified by deploy');
+  assert.equal(await pagesStatus(http,evidence.deploymentId),'succeed','Exact Pages deployment is not successful');
+  const manifestPath='data/snapshots/'+p.target.outputRevision+'/manifest.json';
+  const [releaseResponse,currentResponse,manifestResponse,filesResponse]=await Promise.all(
+    ['data/sync-release.json','data/current.json',manifestPath,'data/sync-files.json'].map(name=>http.get(new URL(name,config.siteUrl))));
+  const release=releaseResponse.json();
+  assert.equal(policy.sha(releaseResponse.bytes),binding.receiptSha256,'Public receipt bytes mismatch');
+  assert.equal(policy.sha(currentResponse.bytes),release.currentSha256,'Public current bytes mismatch');
+  assert.equal(policy.sha(filesResponse.bytes),binding.inventorySha256,'Public inventory bytes mismatch');
+  const rows=filesResponse.json().files;
+  const paths=['index.html','event.html','member-analytics.html','song/S001.html','release/R0036.html','assets/js/common.js','data/song-youtube.json'];
+  const events=Object.keys(read(path.join(directory,manifestPath)).hashes.events).slice(-2);
+  paths.push(...events.map(id=>'data/snapshots/'+p.target.outputRevision+'/events/'+id+'.json'),...require('./public-card-tools.json'));
+  for(const name of paths){
+    const expected=rows.find(row=>row.path===name);assert.ok(expected,name);
+    const {bytes}=await http.get(new URL(name,config.siteUrl),{maxBytes:16*1024*1024});
+    assert.equal(bytes.length,expected.bytes);assert.equal(policy.sha(bytes),expected.sha256,'Public bytes mismatch '+name);
+  }
+  const fresh=await freshPlan(p,'post-deploy');
+  const verified=policy.verifiedDeployment({plan:p,release,current:currentResponse.json(),manifestBytes:manifestResponse.bytes,
+    expectedManifestSha:release.snapshotManifestSha256,deployConclusion:process.env.PAGES_DEPLOY_CONCLUSION,
+    latest:fresh.latest,readiness:fresh.readiness,fingerprint:fresh.fingerprint});
+  assert.equal(p.sourceSha,await http.mainSha());
+  state='published';status({verification:verified});
+  save('verification.json',{...evidence,verification:'VERIFIED',checks:paths.length+4,at:new Date().toISOString()});
+  console.log('PAGES_AND_HTTP_VERIFIED');
+ }
  else if(command==='evidence'){const target=path.resolve(options.destination),staging=target+'-input';assert.equal(fs.existsSync(staging),false);fs.mkdirSync(staging);for(const name of fs.readdirSync(out))if(name!=='site')fs.cpSync(path.join(out,name),path.join(staging,name),{recursive:true});require('../ci/batch-trial-contract.cjs').packageArtifact(staging,target);console.log('SANITIZED_EVIDENCE_READY');}
  else throw Error('Unknown command');
 })().catch(e=>{if(policy.failureDisposition(command,e).exitCode===0){state='superseded';status({reason:e.message});output('validated','false');output('allowed','false');output('decision','BLOCKED');console.log('SUPERSEDED_NO_DEPLOY');}else{state='failed';status({error:e.message});console.error(e.stack);process.exitCode=1;}}).finally(()=>save('http-summary-'+command+'.json',{reads:records,signedChecks,contentWrites:0,rawHttpBodiesSaved:false,retries:0}));

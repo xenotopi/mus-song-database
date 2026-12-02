@@ -18,7 +18,51 @@ test('monitor revision GET has no retry, body save, Chrome dependency or all-dat
 for(const status of [403,429,500])test('HTTP '+status+' blocks monitoring without automatic retry',async()=>{let calls=0;const c=client(f.config,{fetch:async()=>{calls++;return response({},status);}});await assert.rejects(c.latest(),/Read HTTP/);assert.equal(calls,1);});
 test('incomplete API envelope and timeout reject without extra requests',async()=>{for(const kind of ['partial','timeout']){let calls=0;const c=client(f.config,{fetch:async()=>{calls++;if(kind==='timeout')throw new DOMException('timed out','TimeoutError');return response({success:true,data:{dataRevision:f.target.dataRevision}});}});await assert.rejects(c.latest());assert.equal(calls,1);}});
 test('HTTP adapter refuses unknown hosts, actions and cross-project readiness',async()=>{let calls=0;const c=client(f.config,{fetch:async()=>{calls++;return response({});}});for(const u of ['https://evil.invalid/a','http://mus-song-db.com/','https://script.google.com/macros/s/other/exec?action=revision','https://script.google.com/macros/s/public-fixture/exec?action=updateAll'])await assert.rejects(c.get(u));assert.equal(calls,0);});
-test('public marker requires actual publisher workflow success, not a deployment claim',async()=>{const current={...f.target,revision:f.target.outputRevision,manifest:'./'+f.target.outputRevision+'/manifest.json'},manifest={revision:f.target.outputRevision,dataRevision:f.target.dataRevision},bytes=x=>Buffer.from(JSON.stringify(x)),release={schemaVersion:1,...f.target,sourceSha:f.sourceSha,fingerprint:f.fingerprint,runId:2,currentSha256:p.sha(bytes(current)),snapshotManifestSha256:p.sha(bytes(manifest))};for(const state of ['in_progress','failure','success']){const c=client(f.config,{fetch:async(url,init)=>{const u=new URL(url);if(u.hostname==='api.github.com'){assert.equal(init.headers.authorization,'Bearer token');return response({head_sha:f.sourceSha,head_branch:'main',path:f.config.publishWorkflowPath,id:2,run_number:2,status:state==='in_progress'?state:'completed',conclusion:state==='in_progress'?null:state});}if(u.pathname.endsWith('current.json'))return response(current);if(u.pathname.endsWith('manifest.json'))return response(manifest);return response(release);},token:'token'});assert.equal((await c.published()).verified,state==='success');}});
+const productionConfig=require('../tools/auto-sync/config.json');
+function publicationFixture({runId=2,sourceSha=f.sourceSha,fingerprint=f.fingerprint,runConclusion='success',
+  deploy='success',verify='success',pages='succeed'}={}) {
+  const target=f.target,repository={id:Number(productionConfig.signedReadiness.repositoryId)};
+  const current={...target,revision:target.outputRevision,manifest:'./'+target.outputRevision+'/manifest.json'};
+  const manifest={...target,revision:target.outputRevision},inventory={schemaVersion:1,files:[]};
+  const release={schemaVersion:1,...target,sourceSha,fingerprint,runId,
+    currentSha256:p.sha(JSON.stringify(current)),snapshotManifestSha256:p.sha(JSON.stringify(manifest)),
+    filesManifestSha256:p.sha(JSON.stringify(inventory))};
+  const run={id:runId,head_sha:sourceSha,head_branch:'main',path:productionConfig.publishWorkflowPath,
+    workflow_id:productionConfig.publishWorkflowId,repository,head_repository:repository,event:'workflow_run',run_attempt:1,
+    run_number:1,status:runConclusion==='in_progress'?'in_progress':'completed',conclusion:runConclusion};
+  const jobs=['build','deploy','verify'].map((name,index)=>({name,run_id:runId,head_sha:sourceSha,status:'completed',
+    conclusion:['success',deploy,verify][index]}));
+  const artifacts=['sync-pages-request','sync-pages-verification'].map((name,index)=>({name,id:index+100,expired:false,workflow_run:{id:runId}}));
+  const evidence={schemaVersion:1,runId,sourceSha,attempt:1,target,receiptSha256:p.sha(JSON.stringify(release)),
+    inventorySha256:release.filesManifestSha256,deploymentId:'test-deployment',artifactId:202};
+  return {replies:[
+    ['/data/current.json',current],['/data/snapshots/'+target.outputRevision+'/manifest.json',manifest],
+    ['/data/sync-release.json',release],['/actions/runs/'+runId,run],['/data/sync-files.json',inventory],
+    ['/actions/runs/'+runId+'/attempts/1/jobs',{total_count:jobs.length,jobs}],
+    ['/actions/runs/'+runId+'/artifacts',{total_count:artifacts.length,artifacts}],
+    ['/pages/deployments/test-deployment',{status:pages}],
+  ],evidence};
+}
+
+test('public marker requires exact Pages success, successful deploy and HTTP verification for this run',async()=>{
+  for(const scenario of [
+    {expected:true},{runId:46702410375,deploy:'skipped',verify:'skipped'},{deploy:'failure'},{verify:'skipped'},{verify:'failure'},
+    {runConclusion:'failure'},{runConclusion:'in_progress'},{pages:'deployment_failed'},
+    {mismatch:'deploymentId'},{mismatch:'receiptSha256'},{mismatch:'sourceSha'},{publicInventoryChanged:true},
+  ]){
+    const {replies,evidence}=publicationFixture(scenario);
+    const c=client(productionConfig,{token:'fixture-reader',fetch:async(url,init)=>{
+      const u=new URL(url),pathname=u.pathname.replace('/repos/'+productionConfig.repository,'');
+      if(u.hostname==='api.github.com')assert.equal(init.headers.authorization,'Bearer fixture-reader');
+      const value=replies.find(([path])=>path===pathname)?.[1];
+      assert.ok(value,'Unexpected public read');
+      return response(scenario.publicInventoryChanged&&pathname==='/data/sync-files.json'?{files:['changed']}:value);
+    },decodeEvidence:({artifact})=>artifact.name==='sync-pages-request'?evidence:{
+      ...evidence,verification:'VERIFIED',...(scenario.mismatch?{[scenario.mismatch]:'wrong'}:{})}});
+    if(scenario.publicInventoryChanged)await assert.rejects(c.published(),/Public file inventory changed/);
+    else assert.equal((await c.published()).verified,scenario.expected===true,JSON.stringify(scenario));
+  }
+});
 test('manual and completion-event workflows preserve the reviewed permission boundaries',()=>{
   const {yaml}=require(path.join(path.dirname(require.resolve('playwright/package.json')),'../playwright-core/lib/utilsBundle.js'));
   const github=path.resolve(__dirname,'../.github');
@@ -49,7 +93,8 @@ test('manual and completion-event workflows preserve the reviewed permission bou
   });
   const monitor=load('workflows',monitorName);
   assert.deepEqual(Object.keys(monitor.on),['workflow_dispatch']);
-  assert.deepEqual(monitor.permissions,{contents:'read',actions:'read'});
+  assert.deepEqual(monitor.permissions,{contents:'read',actions:'read',pages:'read'});
+  delete monitor.permissions.pages;
   assert.equal(monitor.concurrency.queue,'max');
   delete monitor.concurrency.queue;
   assert.deepEqual(monitor.on.workflow_dispatch.inputs.completion_notice,{
@@ -80,11 +125,22 @@ test('manual and completion-event workflows preserve the reviewed permission bou
   const publisher=load('workflows',publishName);
   assert.deepEqual(Object.keys(publisher.on),['workflow_run','workflow_dispatch']);
   assert.deepEqual(publisher.concurrency,{group:'musdb-pages-production','cancel-in-progress':false,queue:'max'});
-  assert.deepEqual(publisher.permissions,{contents:'read',actions:'read'});
+  assert.deepEqual(publisher.permissions,{contents:'read',actions:'read',pages:'read'});
+  delete publisher.permissions.pages;
   assert.deepEqual(publisher.jobs.deploy.permissions,{
     contents:'read',actions:'read',pages:'write','id-token':'write'
   });
   assert.equal(publisher.jobs.deploy.environment.name,'musdb-sync-signing');
+  const approval=publisher.jobs.manual_approval;
+  assert.deepEqual(approval.permissions,{});
+  assert.equal(approval.environment,'musdb-pages-approval');
+  assert.equal(approval.if.replace(/\s+/g,' ').trim(),[
+    "github.event_name == 'workflow_dispatch' && needs.build.outputs.validated == 'true' &&",
+    "vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && vars.MUSDB_PUBLICATION_FENCE_ENABLED == 'true'"
+  ].join(' '));
+  delete publisher.jobs.manual_approval;
+  assert.deepEqual(publisher.jobs.verify.permissions,{actions:'read',contents:'read',pages:'read'});
+  delete publisher.jobs.verify.permissions;
   for (const [name,job] of Object.entries(publisher.jobs)) {
     if (name!=='deploy') assert.equal(job.permissions,undefined);
     assert.match(job.steps[0].uses,/^actions\/checkout@[a-f0-9]{40}$/);
@@ -100,7 +156,8 @@ test('manual and completion-event workflows preserve the reviewed permission bou
 
   // Validate each authorized addition before comparing the unchanged baseline, step by step.
   const newGuard=[
-    "((github.event_name == 'workflow_dispatch' && inputs.publish == true) ||",
+    "((github.event_name == 'workflow_dispatch' && inputs.publish == true && github.run_attempt == 1 &&",
+    "  vars.MUSDB_EVENT_ACTOR_ID != '' && format('{0}', github.actor_id) == vars.MUSDB_EVENT_ACTOR_ID) ||",
     " (github.event_name == 'workflow_run' && vars.MUSDB_EVENT_PUBLICATION_ENABLED == 'true' &&",
     "  vars.MUSDB_PUBLICATION_FENCE_ENABLED == 'true' && vars.MUSDB_EVENT_ACTOR_ID != '' &&",
     "  github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.run_attempt == 1 &&",
@@ -138,32 +195,51 @@ test('manual and completion-event workflows preserve the reviewed permission bou
   delete buildEnv.MUSDB_DIRECT_SOURCE_KEY;
   const deploy=publisher.jobs.deploy, baseline=expectedPublisher.jobs.deploy;
   const normalizeCondition=condition=>condition.replace(/\s+/g,' ');
-  assert.equal(normalizeCondition(deploy.if),normalizeCondition([baseline.if+" && vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' &&",
-    "(vars.MUSDB_PUBLICATION_FENCE_ENABLED == 'true' ||",
-    " (github.event_name == 'workflow_dispatch' && inputs.publish == true && vars.MUSDB_LEGACY_MANUAL_ENABLED == 'true' &&",
-    "  vars.MUSDB_EVENT_MONITOR_ENABLED != 'true' && vars.MUSDB_EVENT_PUBLICATION_ENABLED != 'true'))"].join(' ')));
+  assert.deepEqual(deploy.needs,['plan','build','manual_approval']);
+  deploy.needs=baseline.needs;
+  assert.equal(normalizeCondition(deploy.if),normalizeCondition([
+    "!cancelled() && needs.build.result == 'success' && needs.build.outputs.validated == 'true' &&",
+    "((github.event_name == 'workflow_run' && needs.manual_approval.result == 'skipped') ||",
+    " (github.event_name == 'workflow_dispatch' && needs.manual_approval.result == 'success')) &&",
+    "vars.MUSDB_AUTO_SYNC_ENABLED == 'true' && vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' &&",
+    "vars.MUSDB_PUBLICATION_FENCE_ENABLED == 'true'"].join(' ')));
   deploy.if=baseline.if;
+  assert.equal(deploy.environment.name,'musdb-sync-signing');
+  assert.equal(Object.hasOwn(deploy.environment,'url'),false);
+  deploy.environment.url=baseline.environment.url;
   assert.equal(deploy.outputs.fenced,'${{ steps.begin.outputs.allowed }}');
   delete deploy.outputs.fenced;
   const upload=deploy.steps.find(step=>step.uses?.startsWith('actions/upload-pages-artifact@'));
   assert.equal(upload.if,"vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps.gate.outputs.allowed == 'true'");
+  assert.equal(upload.id,'pages_archive');
+  delete upload.id;
   upload.if=baseline.steps.find(step=>step.uses?.startsWith('actions/upload-pages-artifact@')).if;
   const freshness=deploy.steps.find(step=>step.id==='freshness');
   const oldFreshness=baseline.steps.find(step=>step.id==='freshness');
-  assert.equal(freshness.if,"steps.gate.outputs.allowed == 'true' && (steps.fence.outputs.acquired == 'true' || steps.gate.outputs.legacy == 'true')");
+  assert.equal(freshness.if,"steps.gate.outputs.allowed == 'true' && steps.fence.outputs.acquired == 'true'");
   assert.equal(freshness.name,'Recheck the approved package and completion after upload');
   freshness.if=oldFreshness.if;
   freshness.name=oldFreshness.name;
   const pages=deploy.steps.find(step=>step.id==='pages');
+  assert.equal(pages.env.MUSDB_PAGES_ARTIFACT_ID,'${{ steps.pages_archive.outputs.artifact_id }}');
+  assert.match(pages.run,/node tools\/auto-sync\/pages-request\.cjs /);
+  assert.equal(pages.env.GITHUB_TOKEN,'${{ github.token }}');
+  delete pages.run;
+  delete pages.env;
+  pages.uses=baseline.steps.find(step=>step.id==='pages').uses;
+  const requestArtifact=deploy.steps.findIndex(step=>step.with?.name==='sync-pages-request');
+  assert.ok(requestArtifact>deploy.steps.indexOf(pages));
+  const [requestUpload]=deploy.steps.splice(requestArtifact,1);
+  assert.equal(requestUpload.if,'always()');
+  assert.match(requestUpload.with.path,/\/pages-deployment\.json$/);
   assert.equal(normalizeCondition(pages.if),normalizeCondition(["vars.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps.freshness.outputs.allowed == 'true' &&",
-    "(steps.begin.outputs.allowed == 'true' ||",
-    " (github.event_name == 'workflow_dispatch' && inputs.publish == true && steps.gate.outputs.legacy == 'true' && steps.freshness.outputs.legacy == 'true'))"].join(' ')));
+    "steps.fence.outputs.acquired == 'true' && steps.begin.outputs.allowed == 'true'"].join(' ')));
   pages.if=baseline.steps.find(step=>step.id==='pages').if;
   const at=deploy.steps.indexOf(freshness);
   assert.match(deploy.steps[at-2].uses,/^actions\/upload-pages-artifact@/);
   assert.deepEqual(deploy.steps.splice(at-1,1)[0],{
     id:'fence',name:'Acquire the publication fence shared with management updates',
-    if:"steps.gate.outputs.allowed == 'true' && steps.gate.outputs.legacy == 'false'",env:fenceEnv,run:'node tools/auto-sync/publication-fence.cjs acquire'
+    if:"steps.gate.outputs.allowed == 'true'",env:fenceEnv,run:'node tools/auto-sync/publication-fence.cjs acquire'
   });
   assert.deepEqual(deploy.steps.splice(at,1)[0],{
     id:'begin',name:'Persist that a Pages request may be issued',
@@ -175,8 +251,17 @@ test('manual and completion-event workflows preserve the reviewed permission bou
     env:fenceEnv,run:'node tools/auto-sync/publication-fence.cjs abandon'
   });
   const verify=publisher.jobs.verify;
+  const requestDownload=verify.steps.findIndex(step=>step.with?.name==='sync-pages-request');
+  assert.ok(requestDownload>0);
+  assert.equal(verify.steps[requestDownload].with.path,'${{ runner.temp }}/pages');
+  verify.steps.splice(requestDownload,1);
   const verification=verify.steps.findIndex(step=>/ cli\.cjs verify |\/cli\.cjs verify /.test(step.run||''));
   assert.ok(verification>=0);
+  assert.match(verify.steps[verification].run,/--deployment="\$RUNNER_TEMP\/pages\/pages-deployment\.json"/);
+  verify.steps[verification].run=verify.steps[verification].run.replace(' --deployment="$RUNNER_TEMP/pages/pages-deployment.json"','');
+  const verificationArtifact=verify.steps.splice(verification+1,1)[0];
+  assert.equal(verificationArtifact.with.name,'sync-pages-verification');
+  assert.equal(verificationArtifact.with['if-no-files-found'],'error');
   assert.deepEqual(verify.steps.splice(verification+1,1)[0],{
     name:'Release the publication fence after successful production verification',
     if:"needs.deploy.outputs.fenced == 'true'",
@@ -197,9 +282,10 @@ test('a single explicit Pages switch stops manual, automatic and recovery reques
   assert.match(recovery.slice(recovery.indexOf('  deploy:')),/inputs\.recovery_ticket != ''/);
   assert.match(recovery,/if: vars\.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps\.baseline\.outputs\.allowed == 'true' && steps\.recovery\.outputs\.allowed == 'true'/);
   assert.match(publisher.slice(publisher.indexOf('  deploy:')),switchCheck);
-  assert.match(publisher,/vars\.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps\.freshness\.outputs\.allowed == 'true' &&\s+\(steps\.begin\.outputs\.allowed == 'true' \|\|/);
+  assert.match(publisher,/vars\.MUSDB_PAGES_DEPLOY_ENABLED == 'true' && steps\.freshness\.outputs\.allowed == 'true' &&\s+steps\.fence\.outputs\.acquired == 'true' && steps\.begin\.outputs\.allowed == 'true'/);
   const env={MUSDB_PUBLICATION_FENCE_ENABLED:'true',MUSDB_EVENT_PUBLICATION_ENABLED:'true',MUSDB_RUN_REF_PROTECTED:'true',
     GITHUB_REPOSITORY:config.repository,GITHUB_REPOSITORY_ID:config.signedReadiness.repositoryId,GITHUB_REF:'refs/heads/main',
+    GITHUB_ACTOR_ID:'101',MUSDB_EVENT_ACTOR_ID:'101',
     GITHUB_RUN_ID:'1',GITHUB_RUN_ATTEMPT:'1',GITHUB_SHA:'1'.repeat(40),MUSDB_DIRECT_FENCE_KEY:'2'.repeat(64)};
   let calls=0;
   const fetch=async()=>{calls++;throw new Error('sentinel');};
@@ -232,37 +318,37 @@ for (const outcome of ['NO_OP','CHECK','BLOCKED','FAIL']) test('monitor CLI reco
   const configFile=path.join(root,'tools/auto-sync/config.json');
   const settings=require(configFile),localFingerprint=p.sourceFingerprint(root);
   const sourceSha=cp.execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim();
-  const shaPrefix=f.target.outputRevision;
   const site=new URL(settings.siteUrl);
-  const current={...f.target,revision:shaPrefix,manifest:'./'+shaPrefix+'/manifest.json'};
-  const manifest={...f.target,revision:shaPrefix};
-  const release={
-    schemaVersion:1,...f.target,sourceSha,runId:99,
-    fingerprint:outcome==='CHECK'?(localFingerprint==='1'.repeat(64)?'2':'1').repeat(64):localFingerprint,
-    currentSha256:p.sha(JSON.stringify(current)),snapshotManifestSha256:p.sha(JSON.stringify(manifest))
-  };
+  const fixture=publicationFixture({runId:99,sourceSha,
+    fingerprint:outcome==='CHECK'?(localFingerprint==='1'.repeat(64)?'2':'1').repeat(64):localFingerprint});
   const revisionUrl=new URL(settings.apiUrl);
   revisionUrl.searchParams.set('action','revision');
   const repo='https://api.github.com/repos/'+settings.repository;
   const replies=[
     [revisionUrl.href,outcome==='FAIL'?503:200,{success:true,data:f.target}],
-    [new URL('data/current.json',site).href,200,current],
-    [new URL('data/snapshots/'+shaPrefix+'/manifest.json',site).href,200,manifest],
-    [new URL('data/sync-release.json',site).href,200,release],
-    [repo+'/actions/runs/99',200,{id:99,head_sha:sourceSha,head_branch:'main',path:settings.publishWorkflowPath,run_number:1,status:'completed',conclusion:'success'}],
+    ...fixture.replies.map(([route,payload])=>{
+      if(route.startsWith('/data/'))return [new URL(route,site).href,200,payload];
+      const query=route.endsWith('/jobs')||route.endsWith('/artifacts')?'?per_page=100':'';
+      return [repo+route+query,200,payload];
+    }),
+    [repo+'/actions/runs/99/artifacts?per_page=100',200,fixture.replies.find(([route])=>route.endsWith('/artifacts'))[1]],
     [repo+'/commits/main',200,{sha:sourceSha}]
   ];
   const preload=path.join(dir,'mock-fetch.cjs'),outputs=path.join(dir,'github-output');
   fs.writeFileSync(preload,`
     const assert=require('node:assert/strict');
     require(${JSON.stringify(configFile)}).enabled=true;
+    const moduleUnderTest=require(${JSON.stringify(path.join(root,'tools/auto-sync/http.cjs'))});
+    const original=moduleUnderTest.client,evidence=${JSON.stringify(fixture.evidence)};
+    moduleUnderTest.client=(config,options)=>original(config,{...options,token:'fixture-reader',
+      decodeEvidence:({artifact})=>artifact.name==='sync-pages-request'?evidence:{...evidence,verification:'VERIFIED'}});
     const replies=${JSON.stringify(replies)};
     global.fetch=async (url,init)=>{
       assert.equal(init.method,'GET');
       assert.equal(init.body,undefined);
-      const next=replies.shift();
-      assert.ok(next,'Unexpected extra network request');
-      assert.equal(String(url),next[0]);
+      const index=replies.findIndex(item=>item[0]===String(url));
+      assert.ok(index>=0,'Unexpected extra network request');
+      const [next]=replies.splice(index,1);
       return new Response(JSON.stringify(next[2]),{status:next[1]});
     };
   `);

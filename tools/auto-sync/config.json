@@ -13,6 +13,7 @@
   },
   "monitorWorkflowPath": ".github/workflows/auto-sync-revision-monitor.yml",
   "publishWorkflowPath": ".github/workflows/auto-sync-publish.yml",
+  "publishWorkflowId": 425885955,
   "minimumStableSeconds": 60,
   "maximumReadinessAgeSeconds": 120,
   "buildBudgetMinutes": 70,

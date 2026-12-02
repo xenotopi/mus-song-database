@@ -90,13 +90,21 @@ function invocation(action,env){
 
 async function publicationFence(action,{env=process.env,fetch=global.fetch,payload={}}={}){
   assert.ok(Object.hasOwn(operations,action),'Unknown publication operation');
-  const [route,...allowed]=operations[action];
+  let [route,...allowed]=operations[action];
   const {role,mode,run}=invocation(action,env);
   if (action==='baseline-begin') {
-    const target=selectRecoveryTarget(payload.targetId);
-    assert.equal(payload.targetSha256,target.targetSha256,'Recovery target does not match the verified bundle');
     assert.ok(typeof payload.ticket==='string' && /^[a-f0-9]{32}$/.test(payload.ticket),'Missing one-time approval');
-    assert.deepEqual(payload.asset,recoveryAssetBinding(target),'Recovery approval does not bind the pinned Release Asset');
+    if(payload.targetId==='previous-verified'){
+      assert.equal(payload.predecessor?.id,payload.targetId);
+      assert.equal(payload.predecessor.targetSha256,payload.targetSha256);
+      assert.equal(String(payload.failed?.runId),env.FAILED_RUN,'Recovery differs from the selected incident');
+      assert.deepEqual(payload.asset,recoveryAssetBinding(payload.predecessor));
+      route='baseline/begin-v4';
+    } else {
+      const target=selectRecoveryTarget(payload.targetId);
+      assert.equal(payload.targetSha256,target.targetSha256,'Recovery target does not match the verified bundle');
+      assert.deepEqual(payload.asset,recoveryAssetBinding(target),'Recovery approval does not bind the pinned Release Asset');
+    }
   }
   const key=action==='open-source'?env.MUSDB_DIRECT_SOURCE_KEY:env.MUSDB_DIRECT_FENCE_KEY;
   const result=await callDirect({role,route,payload:{...payload,mode,run},key,fetch});
@@ -107,11 +115,17 @@ async function publicationFence(action,{env=process.env,fetch=global.fetch,paylo
 function deploymentPayload(action,env){
   if(action==='baseline-begin'){
     requirePagesDeployment(env);
-    const target=selectRecoveryTarget(env.MUSDB_RECOVERY_TARGET),asset=recoveryAssetBinding(target);
+    const binding=env.MUSDB_RECOVERY_TARGET==='previous-verified'?JSON.parse(fs.readFileSync(
+      path.join(env.RUNNER_TEMP,'recovery-diff','coordinator-binding.json'))):null;
+    const target=binding?.target??selectRecoveryTarget(env.MUSDB_RECOVERY_TARGET);
+    assert.equal(target.id,env.MUSDB_RECOVERY_TARGET);
+    assert.equal(target.targetSha256,env.MUSDB_RECOVERY_TARGET_SHA256,'Recovery target changed after preparation');
+    const asset=recoveryAssetBinding(target);
     assert.equal(env.MUSDB_RECOVERY_RELEASE_ID,String(asset.releaseId),'Prepared recovery Release differs from the pinned Release');
     assert.equal(env.MUSDB_RECOVERY_ASSET_ID,String(asset.assetId),'Prepared recovery Asset differs from the pinned Asset');
     return {ticket:env.MUSDB_BASELINE_RECOVERY_TICKET,targetId:target.id,
-      targetSha256:env.MUSDB_RECOVERY_TARGET_SHA256,asset};
+      targetSha256:env.MUSDB_RECOVERY_TARGET_SHA256,asset,
+      ...(binding?{predecessor:target,failed:binding.failed}:{})};
   }
   if(!['begin','verified','check'].includes(action))return {};
   const filename=action==='check'?'candidate-plan.json':'accepted-plan.json';

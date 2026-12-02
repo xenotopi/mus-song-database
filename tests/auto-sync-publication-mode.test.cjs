@@ -112,5 +112,15 @@ test('recovery requires a failed-run diff and both approvals ahead of Pages',()=
   assert.match(workflow.slice(workflow.indexOf('  deploy:')),/environment:\s+name: github-pages/);
   assert.match(workflow,/run: node tools\/auto-sync\/pages-request\.cjs/);
   const code=fs.readFileSync(cli,'utf8');
-  assert.match(code,/const \{diff,request,approval\}=await recoveryPackage\(true\);\s+assert\.equal\(diff\.status,'PASS'.*\);\s+await verifyApproval\(http,approval\);/);
+  assert.match(code,/const \{diff,request,approval,target\}=await recoveryPackage\(true\);\s+assert\.equal\(diff\.status,'PASS'.*\);\s+await verifyApproval\(http,approval\);/);
+  assert.ok(code.indexOf("save('coordinator-binding.json'")>code.indexOf('await verifyApproval(http,approval)'));
+});
+
+test('every normal Pages deployment must have a recoverable public baseline before proceeding',()=>{
+  const code=fs.readFileSync(cli,'utf8');
+  const gate=code.slice(code.indexOf("else if(command==='predeploy')"),code.indexOf("else if(command==='verify')"));
+  assert.match(gate,/confirmDiffBaseline\(published,b\.publicationDiff\.baseline\);\s+const archive=await requireRecoveryReady\(http,published,config\);/);
+  assert.match(gate,/save\('pages-binding.json',\{\.\.\.request,archive\}\)/);
+  assert.ok(gate.indexOf('await requireRecoveryReady')<gate.indexOf("output('allowed','true')"));
+  assert.match(gate,/if\(!automatic\(\)\)await verifyApproval/);
 });

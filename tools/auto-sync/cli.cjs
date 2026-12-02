@@ -5,7 +5,9 @@ const {freezeSource}=require('./frozen-source.cjs');
 const {publicationFence}=require('./publication-fence.cjs');
 const {fileEntry,loadPublishedBaseline,comparePublication,trackedSourceMatches}=require('./publication-diff.cjs');
 const {bindPublicationSource,confirmPublishedSnapshot,requirePagesDeployment,validatePublicationSource}=require('./publication-mode.cjs');
-const {selectRecoveryTarget,recoveryAssetBinding,verifyRecoveryArchive,verifyRecoveryOrigin,verifyRecoverySite}=require('./recovery-target.cjs');
+const {resolveRecoveryTarget,requireRecoveryReady,recoveryArchiveGate,recoveryAssetBinding,verifyRecoveryOrigin,verifyRecoverySite}=require('./recovery-target.cjs');
+const {fileDigest}=require('./archive-upload.cjs');
+const {inspectZip}=require('./public-archive-zip.cjs');
 const {assertOwnerDispatch,approvalBinding,approvalComment,verifyApproval}=require('./publication-approval.cjs');
 const {pagesStatus,validatePagesEvidence}=require('./pages-evidence.cjs');
 const {verifyRecoveryDiff,verifyRestoredSite}=require('./recovery-diff.cjs');
@@ -31,6 +33,7 @@ async function freshPlan(plan,phase){
 }
 const automatic=()=>process.env.GITHUB_EVENT_NAME==='workflow_run';
 const recoveryWorkflow='.github/workflows/auto-sync-pages-migration.yml';
+const recoveryTarget=()=>resolveRecoveryTarget({http,config,id:options.target,failedRunId:Number(options['failed-run-id'])});
 function requestBinding(kind,verified){
   const run=runInfo();
   return {kind,runId:run.runId,sourceSha:run.sha,target:policy.revisions(verified.release),
@@ -53,8 +56,8 @@ async function recoveryPackage(checkBytes){
     assert.ok(fs.existsSync(path.join(directory,name)),'Recovery bundle has no verified publication receipt or inventory');
   }
   await requireRecoveryContext();
-  const target=selectRecoveryTarget(options.target);
-  await verifyRecoveryOrigin({http,target});
+  const target=await recoveryTarget();
+  if(target.id!=='previous-verified')await verifyRecoveryOrigin({http,target});
   const previous=verifyRecoverySite(target,directory);
   const failed=site.verifySite(path.resolve(options.failed));
   const diff=await verifyRecoveryDiff({http,config,previous,failed,failedRunId:Number(options['failed-run-id']),target,checkBytes});
@@ -64,7 +67,7 @@ async function recoveryPackage(checkBytes){
   assert.match(ticket??'',/^[a-f0-9]{32}$/,'Missing one-time recovery ticket');
   const approval=deployApproval(request,{...diff.incident,targetId:target.id,
     asset:recoveryAssetBinding(target),diffSha256:policy.sha(JSON.stringify(diff.diff)),ticketSha256:policy.sha(ticket)});
-  return {diff,request,approval};
+  return {diff,request,approval,target};
 }
 function eventConfig(){return {...config,repositoryId:Number(config.signedReadiness.repositoryId),monitorWorkflowId:425885956,
   trustedDispatchActorId:Number(process.env.MUSDB_EVENT_ACTOR_ID)};}
@@ -245,11 +248,11 @@ async function build(){const p=await validatePlan(plan());assert.equal(config.en
  else if(command==='build')await build();
  else if(command==='recovery-select'){
   requirePagesDeployment(process.env);
-  const target=selectRecoveryTarget(options.target);
-  const binding=recoveryAssetBinding(target);
   await requireRecoveryContext();
-  await verifyRecoveryOrigin({http,target});
   assert.match(options['failed-run-id']??'',/^[1-9]\d*$/,'Missing failed publisher run');
+  const target=await recoveryTarget();
+  const binding=recoveryAssetBinding(target);
+  if(target.id!=='previous-verified')await verifyRecoveryOrigin({http,target});
   const run=(await http.gh('/actions/runs/'+options['failed-run-id'])).json();
   assert.ok(String(run.id)===options['failed-run-id']&&run.path===config.publishWorkflowPath&&run.workflow_id===config.publishWorkflowId&&
     run.head_branch===config.branch&&run.run_attempt===1&&run.conclusion==='failure'&&run.status==='completed',
@@ -261,8 +264,12 @@ async function build(){const p=await validatePlan(plan());assert.equal(config.en
  }
  else if(command==='recovery-archive'){
   requirePagesDeployment(process.env);
-  const target=selectRecoveryTarget(options.target);
-  verifyRecoveryArchive(target,fs.readFileSync(path.resolve(options.archive)));
+  await requireRecoveryContext();
+  const target=await recoveryTarget();
+  const archive=path.resolve(options.archive);
+  const bytes=await fileDigest(archive);
+  assert.ok(bytes.size===target.archiveBytes && bytes.sha256===target.archiveSha256,'Recovery archive SHA256 or size mismatch');
+  verifyRecoverySite(target,null,()=>inspectZip(archive));
  }
  else if(command==='recovery-diff'){
   const {diff,approval}=await recoveryPackage(false);
@@ -275,16 +282,18 @@ async function build(){const p=await validatePlan(plan());assert.equal(config.en
   output('allowed','true');
  }
  else if(command==='recheck-recovery'){
-  const {diff,request,approval}=await recoveryPackage(true);
+  const {diff,request,approval,target}=await recoveryPackage(true);
   assert.equal(diff.status,'PASS','Recovery target is already live');
   await verifyApproval(http,approval);
-  save('pages-binding.json',request);
+  const archive=await recoveryArchiveGate(http,config,target);
+  save('pages-binding.json',{...request,archive,approval});
   save('recovery-diff.json',diff);
+  if(target.id==='previous-verified')save('coordinator-binding.json',{target,failed:diff.incident});
   output('allowed','true');
  }
  else if(command==='recovery-verify'){
   await requireRecoveryContext();
-  const target=selectRecoveryTarget(options.target), previous=verifyRecoverySite(target,path.resolve(options.site));
+  const target=await recoveryTarget(), previous=verifyRecoverySite(target,path.resolve(options.site));
   const deployment=validatePagesEvidence(read(path.resolve(options.deployment)),requestBinding('recovery',previous));
   assert.equal(deployment.status,'succeed','Recovery Pages submission not successful');
   assert.equal(await pagesStatus(http,deployment.deploymentId),'succeed','Recovery Pages status unknown');
@@ -303,13 +312,14 @@ async function build(){const p=await validatePlan(plan());assert.equal(config.en
   assert.equal(b.publicationDiff?.status,'PASS','A build-time publication diff is required');
   const published=await http.published();
   confirmDiffBaseline(published,b.publicationDiff.baseline);
+  const archive=await requireRecoveryReady(http,published,config);
   const publicationDiff=await auditPublicationDiff({published,verified:v,directory:path.resolve(options.site),verifiedDerived:b.verifiedDerived});
   assert.equal(publicationDiff.status,'PASS','No public payload change to deploy');
   assert.deepEqual(publicationDiff,b.publicationDiff,'Publication diff changed after the build');
   const request=requestBinding('publish',v);
   if(!automatic())await verifyApproval(http,deployApproval(request));
   await guard(p,b.checks,publicationDiff.baseline);
-  save('pages-binding.json',request);
+  save('pages-binding.json',{...request,archive});
   state='deploying';status();output('allowed','true');console.log('DEPLOY_GATE_PASS');}
  else if(command==='verify'){
   const p=await validatePlan(plan()),directory=path.resolve(options.site),local=site.verifySite(directory);

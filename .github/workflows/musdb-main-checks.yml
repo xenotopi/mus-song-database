@@ -41,3 +41,5 @@ jobs:
           node --test --test-concurrency=1
           tests/auto-sync-policy.test.cjs
           tests/auto-sync-pages-safety.test.cjs
+          tests/auto-sync-publication-archive.test.cjs
+          tests/auto-sync-archive-transport.test.cjs

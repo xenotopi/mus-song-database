@@ -1,0 +1,56 @@
+name: MUSDB approval-only safety trial
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  prepare:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'xenotopi/mus-song-database' && github.repository_id == '1318600615' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.actor_id == '311514545' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/approval-only-trial.cjs
+          sparse-checkout-cone-mode: false
+      - name: Check protection settings and print the trial comment
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/approval-only-trial.cjs prepare
+
+  approve:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: musdb-pages-approval
+    permissions: {}
+    steps:
+      - run: echo "Approval-only trial; no Pages request."
+
+  verify:
+    needs: [prepare, approve]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/approval-only-trial.cjs
+          sparse-checkout-cone-mode: false
+      - name: Verify this run and its single bound approval
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/approval-only-trial.cjs verify

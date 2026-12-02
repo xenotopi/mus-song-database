@@ -393,3 +393,172 @@ for (const outcome of ['NO_OP','CHECK','BLOCKED','FAIL']) test('monitor CLI reco
   assert.equal(plan.monitorRunId,100);
   assert.equal(Object.hasOwn(plan,'completionSha256'),false);
 });
+
+const {runTrial}=require('../.github/scripts/approval-only-trial.cjs');
+const trialRepo='xenotopi/mus-song-database';
+const trialWorkflow='.github/workflows/auto-sync-approval-only-trial.yml';
+const trialEnvironment='musdb-pages-approval';
+const trialOwner=311514545;
+const trialSha='a'.repeat(40);
+const trialEnv={
+  GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_REPOSITORY:trialRepo,GITHUB_REPOSITORY_ID:'1318600615',
+  GITHUB_REF:'refs/heads/main',GITHUB_REF_PROTECTED:'true',GITHUB_ACTOR_ID:String(trialOwner),
+  GITHUB_RUN_ATTEMPT:'1',GITHUB_RUN_ID:'123456',GITHUB_SHA:trialSha,
+  GITHUB_WORKFLOW_REF:trialRepo+'/'+trialWorkflow+'@refs/heads/main',GITHUB_TOKEN:'offline-test-token'
+};
+const trialRun='/actions/runs/'+trialEnv.GITHUB_RUN_ID;
+const trialApprovals=trialRun+'/approvals';
+const trialSettings='/environments/'+trialEnvironment;
+const trialPolicies=trialSettings+'/deployment-branch-policies?per_page=100';
+function trialFixture(){
+  const repository={id:1318600615,full_name:trialRepo}, actor={id:trialOwner};
+  const bodies={
+    '/branches/main':{protected:true,commit:{sha:trialSha}},
+    [trialSettings]:{name:trialEnvironment,id:17,can_admins_bypass:false,
+      deployment_branch_policy:{custom_branch_policies:true,protected_branches:false},
+      protection_rules:[{type:'required_reviewers',prevent_self_review:false,reviewers:[{type:'User',reviewer:actor}]}]},
+    [trialPolicies]:{total_count:1,branch_policies:[{name:'main',type:'branch'}]},
+    [trialRun]:{id:123456,run_attempt:1,head_sha:trialSha,head_branch:'main',event:'workflow_dispatch',
+      path:trialWorkflow,repository,head_repository:repository,actor,triggering_actor:actor}
+  };
+  const requests=[], overrides=new Map();
+  const fetcher=async(url,request)=>{
+    assert.equal(request.method,'GET');
+    assert.equal(request.redirect,'error');
+    assert.equal(request.headers.authorization,'Bearer '+trialEnv.GITHUB_TOKEN);
+    const base='https://api.github.com/repos/'+trialRepo;
+    assert.ok(url.startsWith(base+'/'));
+    const endpoint=url.slice(base.length);
+    requests.push(endpoint);
+    if(overrides.has(endpoint))return overrides.get(endpoint);
+    assert.ok(Object.hasOwn(bodies,endpoint),'Unexpected test request');
+    return Response.json(bodies[endpoint]);
+  };
+  return {bodies,requests,overrides,options:{env:trialEnv,fetcher}};
+}
+
+test('approval-only trial workflow is manual, sequential, and has no write permissions',()=>{
+  const {yaml}=require(path.join(path.dirname(require.resolve('playwright/package.json')),'../playwright-core/lib/utilsBundle.js'));
+  const doc=yaml.parse(fs.readFileSync(path.resolve(__dirname,'..',trialWorkflow),'utf8'));
+  assert.equal(doc.name,'MUSDB approval-only safety trial');
+  assert.deepEqual(doc.on,{workflow_dispatch:null});
+  assert.deepEqual(doc.permissions,{});
+  assert.deepEqual(Object.keys(doc.jobs),['prepare','approve','verify']);
+  const {prepare,approve,verify}=doc.jobs;
+  assert.equal(prepare.if,[
+    "github.event_name == 'workflow_dispatch' &&",
+    "github.repository == 'xenotopi/mus-song-database' && github.repository_id == '1318600615' &&",
+    "github.ref == 'refs/heads/main' && github.ref_protected &&",
+    "github.actor_id == '311514545' && github.run_attempt == '1'"
+  ].join(' '));
+  assert.deepEqual(approve,{
+    needs:'prepare','runs-on':'ubuntu-24.04','timeout-minutes':5,environment:trialEnvironment,
+    permissions:{},steps:[{run:'echo "Approval-only trial; no Pages request."'}]
+  });
+  assert.deepEqual(verify.needs,['prepare','approve']);
+  assert.equal(verify.if,undefined);
+  for(const [phase,job] of Object.entries({prepare,verify})){
+    assert.deepEqual(job.permissions,{actions:'read',contents:'read'});
+    assert.equal(job.environment,undefined);
+    assert.equal(job.steps.length,2);
+    assert.deepEqual(job.steps[0],{
+      uses:'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803',
+      with:{'persist-credentials':false,'sparse-checkout':'.github/scripts/approval-only-trial.cjs',
+        'sparse-checkout-cone-mode':false}
+    });
+    assert.deepEqual(job.steps[1].env,{GITHUB_TOKEN:'${{ github.token }}'});
+    assert.equal(job.steps[1].run,'node .github/scripts/approval-only-trial.cjs '+phase);
+  }
+});
+
+test('approval-only trial binds a distinct comment and reads only this protected-main Run',async()=>{
+  const {bodies,requests,options}=trialFixture();
+  const prepared=await runTrial('prepare',options);
+  assert.equal(prepared.runId,trialEnv.GITHUB_RUN_ID);
+  assert.match(prepared.comment,/^MUSDB approval-only trial [a-f0-9]{64}$/);
+  assert.ok(!requests.some(x=>x.startsWith('/actions/runs/')));
+  for(const vars of [{GITHUB_RUN_ID:'123457'},{GITHUB_SHA:'b'.repeat(40)}]){
+    bodies['/branches/main'].commit.sha=vars.GITHUB_SHA||trialSha;
+    const changed=await runTrial('prepare',{...options,env:{...trialEnv,...vars}});
+    assert.notEqual(changed.comment,prepared.comment);
+  }
+  bodies['/branches/main'].commit.sha=trialSha;
+  bodies[trialApprovals]=[{environments:[{name:trialEnvironment,id:17}],state:'approved',
+    user:{id:trialOwner},comment:prepared.comment}];
+  requests.length=0;
+  assert.deepEqual(await runTrial('verify',options),{runId:trialEnv.GITHUB_RUN_ID,approval:'PASS'});
+  assert.deepEqual([...requests].sort(),Object.keys(bodies).sort());
+});
+
+test('approval-only trial blocks unmatched workflow context before HTTP',async()=>{
+  const {options,requests}=trialFixture();
+  for(const [key,value] of Object.entries({
+    GITHUB_EVENT_NAME:'push',GITHUB_REPOSITORY:'outside/repo',GITHUB_REPOSITORY_ID:'1',GITHUB_REF:'refs/tags/main',
+    GITHUB_REF_PROTECTED:'false',GITHUB_ACTOR_ID:'1',GITHUB_RUN_ATTEMPT:'2',GITHUB_WORKFLOW_REF:'outside/other.yml',
+    GITHUB_RUN_ID:'12/other',GITHUB_SHA:'invalid'
+  })){
+    await assert.rejects(runTrial('prepare',{...options,env:{...trialEnv,[key]:value}}),/TRIAL_CONTEXT_MISMATCH/);
+  }
+  assert.equal(requests.length,0);
+});
+
+test('approval-only trial stops on missing protections, changed main and unconfirmed API responses',async()=>{
+  for(const phase of ['prepare','verify']){
+    for(const [endpoint,response,pattern] of [
+      [trialSettings,new Response(null,{status:404}),/ENVIRONMENT_HTTP_404/],
+      [trialSettings,Response.json({id:17,name:trialEnvironment,protection_rules:[]}),/ENVIRONMENT_PROTECTION_MISMATCH/],
+      ['/branches/main',Response.json({protected:true,commit:{sha:'b'.repeat(40)}}),/MAIN_CHANGED_OR_UNPROTECTED/],
+      [trialPolicies,Response.json({total_count:2}),/ENVIRONMENT_BRANCH_POLICY_MISMATCH/]
+    ]){
+      const {options,overrides,requests}=trialFixture();
+      overrides.set(endpoint,response);
+      await assert.rejects(runTrial(phase,options),pattern);
+      assert.ok(!requests.some(x=>x.startsWith('/actions/runs/')));
+    }
+  }
+  for(const [response,pattern] of [
+    [new Response(null,{status:403}),/APPROVAL_HISTORY_HTTP_403/],
+    [new Response(null,{status:204}),/APPROVAL_HISTORY_HTTP_204/],
+    [new Response('broken'),/APPROVAL_HISTORY_INVALID_JSON/],
+    [Response.json({}),/APPROVAL_HISTORY_INVALID/]
+  ]){
+    const {overrides,options}=trialFixture();
+    overrides.set(trialApprovals,response);
+    await assert.rejects(runTrial('verify',options),pattern);
+  }
+});
+
+test('approval-only trial rejects wrong Run identity, missing approvals and approval reuse',async()=>{
+  const {bodies,options}=trialFixture();
+  const {comment}=await runTrial('prepare',options);
+  const review={environments:[{name:trialEnvironment,id:17}],state:'approved',user:{id:trialOwner},comment};
+  for(const [history,pattern] of [
+    [[],/EXPECTED_ONE_TRIAL_APPROVAL/],
+    [[review,review],/EXPECTED_ONE_TRIAL_APPROVAL/],
+    [[{...review,environments:[{name:'github-pages',id:17}]}],/EXPECTED_ONE_TRIAL_APPROVAL/],
+    [[{...review,environments:[{name:trialEnvironment,id:18}]}],/TRIAL_APPROVAL_MISMATCH/],
+    [[{...review,state:'rejected'}],/TRIAL_APPROVAL_MISMATCH/],
+    [[{...review,user:{id:1}}],/TRIAL_APPROVAL_MISMATCH/],
+    [[{...review,comment:comment+' '}],/TRIAL_APPROVAL_MISMATCH/],
+    [[{...review,comment:'MUSDB publish '+comment.split(' ').at(-1)}],/TRIAL_APPROVAL_MISMATCH/]
+  ]){
+    bodies[trialApprovals]=history;
+    await assert.rejects(runTrial('verify',options),pattern);
+  }
+  bodies[trialApprovals]=[review];
+  const original=bodies[trialRun];
+  for(const altered of [{id:123457},{head_sha:'b'.repeat(40)},{run_attempt:2},{actor:{id:1}},
+    {triggering_actor:{id:1}},{repository:{id:1}},{head_branch:'other'},{path:'.github/workflows/other.yml'}]){
+    bodies[trialRun]={...original,...altered};
+    await assert.rejects(runTrial('verify',options),/RUN_IDENTITY_MISMATCH/);
+  }
+});
+
+test('approval-only trial CLI fails with a fixed error and no approval output',()=>{
+  const {spawnSync}=require('node:child_process');
+  const file=path.resolve(__dirname,'../.github/scripts/approval-only-trial.cjs');
+  const result=spawnSync(process.execPath,[file,'unknown'],{encoding:'utf8',timeout:10000});
+  assert.equal(result.status,1);
+  assert.equal(result.stdout,'');
+  assert.equal(result.stderr.trim(),'APPROVAL_ONLY_TRIAL_FAIL TRIAL_PHASE_INVALID');
+});

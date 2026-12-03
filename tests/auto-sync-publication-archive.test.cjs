@@ -7,7 +7,9 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const {test}=require('node:test');
-const defaults=require('../tools/auto-sync/config.json');
+// Archive tests supply their own keys, including the unconfigured case.
+const {publicationArchivePublicKey:_configuredKey,publicationArchiveKeys:_configuredRegistry,...defaults}=
+  require('../tools/auto-sync/config.json');
 const {sha}=require('../tools/auto-sync/policy.cjs');
 const {client}=require('../tools/auto-sync/http.cjs');
 const {archiveBinding,archiveReleaseBody,collectArchiveProof,confirmArchiveHistory,loadArchive,signArchive,verifyArchive}=require('../tools/auto-sync/publication-archive.cjs');

@@ -18,5 +18,14 @@
   "maximumReadinessAgeSeconds": 120,
   "buildBudgetMinutes": 70,
   "eventTransport": "batch-v1",
-  "eventBatchSize": 8
+  "eventBatchSize": 8,
+  "publicationArchiveKeys": {
+    "current": "musdb-archive-v1",
+    "keys": {
+      "musdb-archive-v1": {
+        "status": "active",
+        "publicKey": "MCowBQYDK2VwAyEAzP1K0ZGVwVRAbhcQcRhlYvZu29ELz4snN8KY2/xfN2U="
+      }
+    }
+  }
 }

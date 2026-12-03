@@ -4,6 +4,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const {createHash,createHmac,randomBytes}=require('node:crypto');
+const {performance}=require('node:perf_hooks');
 const config=require('./config.json');
 const {requirePagesDeployment}=require('./publication-mode.cjs');
 const {selectRecoveryTarget,recoveryAssetBinding}=require('./recovery-target.cjs');
@@ -27,39 +28,76 @@ function signedCommand({role,route,payload,key,issuedAt,nonce}){
   return JSON.stringify([...fields,mac]);
 }
 
+class DirectCallError extends Error {
+  constructor(code,{elapsedMs,method,httpStatus,timeout}){
+    const status=Number.isInteger(httpStatus)&&httpStatus>=100&&httpStatus<=599?' httpStatus='+httpStatus:'';
+    super('PUBLICATION_FENCE_UNCONFIRMED '+code+' elapsedMs='+elapsedMs+
+      (method?' method='+method:'')+status+(timeout?' timeout=true':''));
+    this.code=code;
+    this.elapsedMs=elapsedMs;
+  }
+}
+
 async function callDirect({role,route,payload,key,fetch=global.fetch,now=Date.now}){
+  const started=performance.now();
+  let stage='ENDPOINT_INVALID',method,signal,httpStatus;
   try{
     const endpoint=new URL(config.apiUrl);
     assert.equal(endpoint.origin,'https://script.google.com');
     assert.match(endpoint.pathname,/^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/);
     assert.ok(!endpoint.search&&!endpoint.hash&&!endpoint.username&&!endpoint.password);
+    stage='SIGNING_FAILED';
     const nonce=randomBytes(16).toString('hex');
     const body=signedCommand({role,route,payload,key,issuedAt:now(),nonce});
-    const options={redirect:'manual',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(30000)};
-    let response=await fetch(endpoint,{...options,method:'POST',headers:{'content-type':'application/json'},body});
-    if([302,303].includes(response.status)){
+    signal=AbortSignal.timeout(30000);
+    const options={redirect:'manual',referrerPolicy:'no-referrer',signal};
+    method='POST';
+    stage='POST_TRANSPORT';
+    let response=await fetch(endpoint,{...options,method,headers:{'content-type':'application/json'},body});
+    httpStatus=response.status;
+    if([302,303].includes(httpStatus)){
+      stage='REDIRECT_INVALID';
       const redirect=new URL(response.headers.get('location'));
       assert.equal(redirect.origin,'https://script.googleusercontent.com');
       assert.equal(redirect.pathname,'/macros/echo');
       assert.ok(!redirect.username&&!redirect.password&&!redirect.hash);
-      response=await fetch(redirect,{...options,method:'GET'});
+      method='GET';
+      httpStatus=undefined;
+      stage='GET_TRANSPORT';
+      response=await fetch(redirect,{...options,method});
+      httpStatus=response.status;
     }
+    stage='HTTP_STATUS';
     assert.equal(response.status,200);
+    stage='CONTENT_TYPE';
     assert.match(response.headers.get('content-type')||'',/^application\/json\b/i);
+    stage='BODY_READ';
     const chunks=[];
     let size=0;
     for await(const chunk of response.body){
       size+=chunk.length;
-      assert.ok(size<=16384);
+      if(size>16384){
+        stage='BODY_TOO_LARGE';
+        throw new Error();
+      }
       chunks.push(chunk);
     }
+    stage='JSON_INVALID';
     const result=JSON.parse(Buffer.concat(chunks));
+    stage='RESPONSE_SCHEMA';
+    if(result?.success===false || (result?.success===true && result.data?.success===false)){
+      stage='GAS_REJECTED';
+    }
     assert.equal(result.success,true);
     assert.equal(result.data?.success,true);
+    stage='NONCE_MISMATCH';
     assert.equal(result.data?.nonce,nonce);
     return result.data;
-  }catch{
-    throw new Error('PUBLICATION_FENCE_UNCONFIRMED');
+  }catch(error){
+    const code=stage==='SIGNING_FAILED'&&error?.message==='PUBLICATION_KEY_UNAVAILABLE'?'KEY_INVALID':stage;
+    const timeout=signal?.aborted&&['POST_TRANSPORT','GET_TRANSPORT','BODY_READ'].includes(stage);
+    // Original errors may include the URL, signed request, or response contents.
+    throw new DirectCallError(code,{elapsedMs:Math.round(performance.now()-started),method,httpStatus,timeout});
   }
 }
 
@@ -147,7 +185,7 @@ if(require.main===module)Promise.resolve().then(()=>{
   const output={ACQUIRED:'acquired',BUSY:'acquired',DEPLOY_ALLOWED:'allowed',RELEASED:'released'}[status];
   if(output&&process.env.GITHUB_OUTPUT)fs.appendFileSync(process.env.GITHUB_OUTPUT,output+'='+(status!=='BUSY')+'\n');
   console.log(status);
-}).catch(()=>{
-  console.error('PUBLICATION_FENCE_UNCONFIRMED');
+}).catch(error=>{
+  console.error(error instanceof DirectCallError?error.message:'PUBLICATION_FENCE_UNCONFIRMED');
   process.exitCode=1;
 });

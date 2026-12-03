@@ -3,6 +3,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {freezeSource,frozenTransport}=require('../tools/auto-sync/frozen-source.cjs');
+const {callDirect}=require('../tools/auto-sync/publication-fence.cjs');
 const {sha}=require('../tools/auto-sync/policy.cjs');
 const {validateRequest}=require('../tools/ci/read-only-network.cjs');
 const config=require('../tools/auto-sync/config.json');
@@ -58,3 +59,85 @@ for(const [reason,response] of [
     assert.equal(requests,1);
   });
 }
+
+const direct={role:'source_manual',route:'source/open',payload:{mode:'manual',marker:'sensitive-request'},key:'a'.repeat(64)};
+const redirect=()=>new Response(null,{status:302,headers:{
+  location:'https://script.googleusercontent.com/macros/echo?sensitive-redirect=1'
+}});
+
+test('signed source/open still follows the allowed redirect with a body-free GET and a shared timeout',async()=>{
+  let posted, signal;
+  const result=await callDirect({...direct,fetch:async(url,options)=>{
+    if(options.method==='POST'){
+      assert.equal(String(url),config.apiUrl);
+      assert.equal(options.redirect,'manual');
+      posted=JSON.parse(options.body);
+      signal=options.signal;
+      return redirect();
+    }
+    assert.equal(options.method,'GET');
+    assert.equal(url.origin,'https://script.googleusercontent.com');
+    assert.equal(url.pathname,'/macros/echo');
+    assert.equal(options.body,undefined);
+    assert.equal(options.referrerPolicy,'no-referrer');
+    assert.equal(options.signal,signal);
+    return Response.json({success:true,data:{success:true,nonce:posted[4],status:'FROZEN'}});
+  }});
+  assert.equal(result.status,'FROZEN');
+});
+
+const failureCases=[
+  ['KEY_INVALID',[], {key:'sensitive-invalid-key'}],
+  ['POST_TRANSPORT',[()=>{throw new Error('sensitive-request');}]],
+  ['REDIRECT_INVALID',[()=>new Response(null,{status:302,headers:{location:'https://example.org/?sensitive-redirect=1'}})],{status:302}],
+  ['GET_TRANSPORT',[redirect,()=>{throw new Error('sensitive-redirect');}],{method:'GET'}],
+  ['HTTP_STATUS',[redirect,()=>new Response('sensitive-response',{status:403})],{method:'GET',status:403}],
+  ['CONTENT_TYPE',[()=>new Response('<p>sensitive-response</p>')],{status:200}],
+  ['BODY_READ',[()=>new Response(new ReadableStream({start(stream){stream.error(new Error('sensitive-response'));}}),
+    {headers:{'content-type':'application/json'}})],{status:200}],
+  ['BODY_TOO_LARGE',[()=>Response.json('x'.repeat(16385))],{status:200}],
+  ['JSON_INVALID',[()=>new Response('sensitive-response',{headers:{'content-type':'application/json'}})],{status:200}],
+  ['RESPONSE_SCHEMA',[()=>Response.json(null)],{status:200}],
+  ['GAS_REJECTED',[()=>Response.json({success:true,data:{success:false,status:'BLOCKED'}})],{status:200}],
+  ['GAS_REJECTED',[()=>Response.json({success:false,message:'sensitive-response'})],{status:200}],
+  ['NONCE_MISMATCH',[()=>Response.json({success:true,data:{success:true,nonce:'sensitive-nonce'}})],{status:200}]
+];
+
+for(const [code,responses,{key=direct.key,method='POST',status}={}] of failureCases){
+  test('signed source/open reports '+code+' without exposing transport details',async()=>{
+    let calls=0, signature;
+    await assert.rejects(callDirect({...direct,key,fetch:async(_url,options)=>{
+      if(options.body)signature=JSON.parse(options.body).at(-1);
+      return responses[calls++]();
+    }}),error=>{
+      assert.equal(error.code,code);
+      assert.ok(Number.isInteger(error.elapsedMs)&&error.elapsedMs>=0);
+      const expected='PUBLICATION_FENCE_UNCONFIRMED '+code+' elapsedMs='+error.elapsedMs+
+        (responses.length?' method='+method:'')+(status?' httpStatus='+status:'');
+      assert.equal(error.message,expected);
+      assert.equal(error.cause,undefined);
+      assert.doesNotMatch(error.stack,/sensitive-|https?:\/\//);
+      assert.ok(!error.stack.includes(direct.key));
+      if(signature)assert.ok(!error.stack.includes(signature));
+      return true;
+    });
+    assert.equal(calls,responses.length);
+  });
+}
+
+test('signed source/open marks a timeout at the interrupted GET without retrying',async t=>{
+  const controller=new AbortController();
+  const timeout=t.mock.method(AbortSignal,'timeout',ms=>{
+    assert.equal(ms,30000);
+    return controller.signal;
+  });
+  let calls=0;
+  await assert.rejects(callDirect({...direct,fetch:async(_url,options)=>{
+    assert.equal(options.signal,controller.signal);
+    if(++calls===1)return redirect();
+    controller.abort();
+    options.signal.throwIfAborted();
+  }}),/GET_TRANSPORT elapsedMs=\d+ method=GET timeout=true/);
+  assert.equal(calls,2);
+  assert.equal(timeout.mock.callCount(),1);
+});

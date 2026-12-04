@@ -4,10 +4,11 @@ const test=require('node:test');
 const assert=require('node:assert/strict');
 const config=require('../tools/auto-sync/config.json');
 const {assertOwnerDispatch,approvalBinding,approvalComment,verifyApproval}=require('../tools/auto-sync/publication-approval.cjs');
-const {submitPages}=require('../tools/auto-sync/pages-request.cjs');
+const {submitPages,recheckArchive}=require('../tools/auto-sync/pages-request.cjs');
 const {verifiedPublication}=require('../tools/auto-sync/pages-evidence.cjs');
 const {verifyRecoveryDiff}=require('../tools/auto-sync/recovery-diff.cjs');
-const {selectRecoveryTarget}=require('../tools/auto-sync/recovery-target.cjs');
+const {selectRecoveryTarget,resolveRecoveryTarget,requireRecoveryReady,requireCurrentRecoveryIncident,
+  recoveryArchiveGate,recoveryAssetBinding}=require('../tools/auto-sync/recovery-target.cjs');
 const {sha}=require('../tools/auto-sync/policy.cjs');
 const {refreshRecoveryEvidence}=require('../tools/auto-sync/publication-operator.cjs');
 
@@ -127,6 +128,154 @@ test('unknown deployment, mixed or altered site, wrong deployment evidence and m
   const fixture=recoveryFixture();
   fixture.failed.rows=fixture.failed.rows.filter(row=>row.path!=='index.html');
   await assert.rejects(verifyRecoveryDiff(fixture),/missing an existing URL/);
+});
+
+function verifySkippedFixture(){
+  const id=47318729724, revision={
+    dataRevision:'sha256-cd904713a558ae3d2b5b978d243646a4caa6427d1e7256a2200b7a552663febe',
+    outputRevision:'sha256-201bb3b60b42d93c7b7157a4251163ffcb042f081541ea694a1460c4de90e7cc'
+  };
+  const previous={
+    runId:47293788999,sourceSha:'99b299cb79e07d7439a754e4cac14ed821e2c0b7',runNumber:10,fingerprint:hash('e'),
+    dataRevision:'sha256-798f4242eeb4a04cb4efb524a747774a964775d3cbe2b80f268d8f01a6ef6be4',
+    outputRevision:'sha256-2cf352c11632f79eadc8794e143e3fe3a69a9d637ba00f05a323c17ca782e59d'
+  };
+  const receipt='f3dc5f580211fc3ac0efa1555e8814c411ef124bff99634ef2c1aa8229cd1fba';
+  const inventory='b484b7f8636210ae6d96705df766da53041be1b6c84e4df79fb386ea3c2d7b6d';
+  const oldReceipt=sha('previous receipt'),oldInventory=sha('previous inventory');
+  const incident={...run,id,actor:{id:311514545},head_sha:previous.sourceSha,event:'workflow_run',conclusion:'success'};
+  const jobs=['build','deploy','verify'].map((name,i)=>({name,run_id:id,head_sha:previous.sourceSha,status:'completed',
+    conclusion:['success','success','skipped'][i]}));
+  const artifacts=[
+    ['sync-build-receipt',15833500810,'c71e5789b688ca1242ec7411091ff2e01dffe64c531a6580eaeddfea4051f7b1'],
+    ['sync-pages-request',15834115553,'44429757c17c46cb11b13ca4e02e706eb3ace46d5981e9d3467c85474d1c12e8'],
+    ['sync-deployment-state',15833782293,'609d896dfe0793670f32b33b267c166973fc64708c5943a0e3743565b15f817d'],
+    ['sync-validated-site',15833565630,'41944e72ee5426e9866fc2633e5f667d392e7cf67d1e44feeb07e7c4980866cd']
+  ].map(([name,idNumber,digest])=>({name,id:idNumber,digest:'sha256:'+digest,expired:false,expires_at:'2099-12-18T10:56:07Z',workflow_run:{id}}));
+  const submission={schemaVersion:1,kind:'publish',runId:id,attempt:1,sourceSha:previous.sourceSha,target:revision,
+    receiptSha256:receipt,inventorySha256:inventory,status:'succeed',deploymentId:previous.sourceSha,artifactId:15831744877};
+  const release={runId:id,sourceSha:previous.sourceSha,previousVerified:previous,filesManifestSha256:inventory,...revision};
+  const zip={id:831391662,name:'site.zip',size:62877461,sha256:'732510ec558a16215b03c184eb3995e9827471223ca7402476be90dc3c685eb2'};
+  const proof={releaseId:468927368,tag:'pages-proof-47293788999',zip,paths:2,run:{run_number:previous.runNumber},
+    binding:{runId:previous.runId,sourceSha:previous.sourceSha,target:{dataRevision:previous.dataRevision,outputRevision:previous.outputRevision},
+      fingerprint:previous.fingerprint,receiptSha256:oldReceipt,inventorySha256:oldInventory}};
+  const deployment={id:8283660887,sha:previous.sourceSha,environment:'musdb-sync-signing'};
+  const state={pageStatus:'succeed',deploymentStatus:'success',published:{runId:id,...revision,verified:false,release,receiptEntry:{sha256:receipt}}};
+  const http={
+    async gh(endpoint){
+      if(endpoint==='/actions/runs/'+id)return json(incident);
+      if(endpoint==='/actions/runs/'+id+'/attempts/1/jobs?per_page=100')return json({total_count:jobs.length,jobs});
+      if(endpoint==='/actions/runs/'+id+'/artifacts?per_page=100')return json({total_count:artifacts.length,artifacts});
+      if(endpoint==='/deployments?environment=musdb-sync-signing&per_page=1')return json([deployment]);
+      if(endpoint==='/deployments/8283660887/statuses?per_page=1')return json([{state:state.deploymentStatus}]);
+      if(endpoint==='/pages/deployments/'+submission.sourceSha)return json({status:state.pageStatus});
+      assert.fail('Unexpected GitHub read '+endpoint);
+    },
+    async runEvidence(runId,name,file){
+      assert.equal(runId,id);
+      if(name==='sync-build-receipt'&&file==='build.json')return {status:'PASS',release};
+      if(name==='sync-pages-request'&&file==='pages-deployment.json')return submission;
+      assert.fail('Unexpected Artifact read '+name);
+    },
+    async publicationArchive(expected,options){
+      assert.equal(expected.runId,47293788999);
+      assert.equal(expected.sourceSha,previous.sourceSha);
+      assert.deepEqual(expected.target,proof.binding.target);
+      if(options?.withIdentity)return {proof,identity:{releaseId:proof.releaseId,tag:proof.tag,zip}};
+      return proof;
+    },
+    async published(){return state.published;}
+  };
+  const old={release:{...previous,filesManifestSha256:oldInventory},rows:[
+    {path:'data/sync-release.json',bytes:16,sha256:oldReceipt},{path:'data/sync-files.json',bytes:18,sha256:oldInventory}
+  ]};
+  const failed={release,rows:[
+    {path:'data/sync-release.json',bytes:16,sha256:receipt},{path:'data/sync-files.json',bytes:18,sha256:inventory}
+  ]};
+  return {http,id,incident,jobs,artifacts,submission,release,proof,deployment,state,old,failed,
+    select:(targetId='previous-verified')=>resolveRecoveryTarget({http,config,id:targetId,failedRunId:id})};
+}
+
+test('only the reviewed verify-skipped deployment selects its signed predecessor; it remains unverified for publication',async()=>{
+  const f=verifySkippedFixture();
+  const chosen=await f.select();
+  assert.equal(chosen.runId,47293788999);
+  assert.equal(chosen.releaseId,468927368);
+  assert.equal(chosen.assetId,831391662);
+  assert.equal((await verifyRecoveryDiff({http:f.http,config,previous:f.old,failed:f.failed,failedRunId:f.id,target:chosen})).status,'PASS');
+  await assert.rejects(requireRecoveryReady(f.http,f.state.published,config),/Current publication is unverified/);
+  f.state.published={...f.old.release,verified:true,receiptEntry:{sha256:chosen.receiptSha256}};
+  // Recovery verification resolves the approved package again after the predecessor is live.
+  assert.deepEqual(await f.select(),chosen);
+});
+
+test('reviewed recovery refuses changed Run, job, Artifact, Pages request, predecessor and ZIP evidence',async()=>{
+  const scenarios=[
+    [f=>{f.incident.run_attempt=2;},/run identity mismatch/],
+    [f=>{f.incident.conclusion='failure';},/Run identity changed/],
+    [f=>{f.incident.actor.id=101;},/Run identity changed/],
+    [f=>{f.jobs[0].conclusion='failure';},/jobs changed/],
+    [f=>{f.jobs[1].conclusion='failure';},/jobs changed/],
+    [f=>{f.jobs[2].conclusion='success';},/jobs changed/],
+    [f=>{f.jobs.pop();},/jobs changed/],
+    [f=>{f.artifacts.push({name:'sync-pages-verification'});},/now has verification evidence/],
+    [f=>{f.artifacts.push({name:'sync-http-verification-state',expired:true});},/now has verification evidence/],
+    [f=>{f.artifacts.pop();},/missing or ambiguous/],
+    [f=>{f.artifacts[0].digest='sha256:'+hash('a');},/changed or expired/],
+    [f=>{f.artifacts[0].expired=true;},/changed or expired/],
+    [f=>{f.artifacts[0].expires_at='2001-01-01T00:00:00Z';},/changed or expired/],
+    [f=>{f.submission.artifactId++;},/Pages request changed/],
+    [f=>{f.submission.inventorySha256=hash('a');},/does not bind/],
+    [f=>{f.release.previousVerified={...f.release.previousVerified,runId:47062279680};},/predecessor changed/],
+    [f=>{f.proof.releaseId++;},/Asset changed/],
+    [f=>{f.proof.zip.id++;},/Asset changed/],
+    [f=>{f.proof.zip.sha256=hash('a');},/Asset changed/],
+  ];
+  for(const [mutate,pattern] of scenarios){
+    const f=verifySkippedFixture();
+    mutate(f);
+    await assert.rejects(f.select(),pattern);
+  }
+  const f=verifySkippedFixture();
+  const originalGh=f.http.gh;
+  f.http.gh=endpoint=>endpoint.endsWith('/artifacts?per_page=100')?Promise.reject(Error('Read HTTP 503')):originalGh(endpoint);
+  await assert.rejects(f.select(),/Read HTTP 503/);
+  const unrelated={...run,conclusion:'success'};
+  const unrelatedRelease={runId,sourceSha,...target,previousVerified:historical};
+  const other={gh:async()=>json(unrelated),runEvidence:async()=>({status:'PASS',release:unrelatedRelease})};
+  await assert.rejects(resolveRecoveryTarget({http:other,config,id:'previous-verified',failedRunId:runId}),/Failed publication is unconfirmed/);
+});
+
+test('reviewed recovery checks the current deployment and receipt again at the final Pages gate',async()=>{
+  const f=verifySkippedFixture(), chosen=await f.select();
+  const diff=await verifyRecoveryDiff({http:f.http,config,previous:f.old,failed:f.failed,failedRunId:f.id,target:chosen});
+  const archive=await recoveryArchiveGate(f.http,config,chosen);
+  const workflow='.github/workflows/auto-sync-pages-migration.yml';
+  const recoveryEnv={...env,GITHUB_RUN_ID:'47318729725',GITHUB_WORKFLOW_REF:config.repository+'/'+workflow+'@refs/heads/main'};
+  const binding={kind:'recovery',target:chosen,receiptSha256:chosen.receiptSha256,inventorySha256:chosen.inventorySha256};
+  const incident={...diff.incident,targetId:chosen.id,asset:recoveryAssetBinding(chosen)};
+  const approval=approvalBinding({...binding,env:recoveryEnv,path:workflow,incident});
+  const get=f.http.gh;
+  let approvalsRead=0;
+  f.http.gh=async endpoint=>{
+    if(endpoint==='/actions/runs/47318729725')return json({...run,id:47318729725,path:workflow});
+    if(endpoint==='/actions/runs/47318729725/approvals'){
+      approvalsRead++;
+      return json([{state:'approved',user:{id:101},environments:[{name:'musdb-pages-approval'}],comment:approvalComment(approval)}]);
+    }
+    return get(endpoint);
+  };
+  f.deployment.id++;
+  const check=()=>recheckArchive({read:f.http,env:recoveryEnv,binding,workflow,archive,approval,settings:config});
+  await assert.rejects(check(),/Current Pages deployment does not match/);
+  assert.equal(approvalsRead,1);
+  f.deployment.id--;
+  await check();
+  f.state.published.receiptEntry.sha256=hash('a');
+  await assert.rejects(requireCurrentRecoveryIncident(f.http,f.id,f.state.published),/Current Pages site does not match/);
+  f.state.published.receiptEntry.sha256=f.submission.receiptSha256;
+  f.state.deploymentStatus='inactive';
+  await assert.rejects(requireCurrentRecoveryIncident(f.http,f.id,f.state.published),/Current Pages deployment does not match/);
 });
 
 test('recovery approval binds Asset, failed deployment ID, ticket hash and recovery run',()=>{

@@ -5,7 +5,7 @@ const {freezeSource}=require('./frozen-source.cjs');
 const {publicationFence}=require('./publication-fence.cjs');
 const {fileEntry,loadPublishedBaseline,comparePublication,trackedSourceMatches}=require('./publication-diff.cjs');
 const {bindPublicationSource,confirmPublishedSnapshot,requirePagesDeployment,validatePublicationSource}=require('./publication-mode.cjs');
-const {resolveRecoveryTarget,requireRecoveryReady,recoveryArchiveGate,recoveryAssetBinding,verifyRecoveryOrigin,verifyRecoverySite}=require('./recovery-target.cjs');
+const {resolveRecoveryTarget,requireRecoveryIncident,requireRecoveryReady,recoveryArchiveGate,recoveryAssetBinding,verifyRecoveryOrigin,verifyRecoverySite}=require('./recovery-target.cjs');
 const {fileDigest}=require('./archive-upload.cjs');
 const {inspectZip}=require('./public-archive-zip.cjs');
 const {assertOwnerDispatch,approvalBinding,approvalComment,verifyApproval}=require('./publication-approval.cjs');
@@ -252,12 +252,14 @@ async function build(){const p=await validatePlan(plan());assert.equal(config.en
   assert.match(options['failed-run-id']??'',/^[1-9]\d*$/,'Missing failed publisher run');
   const target=await recoveryTarget();
   const binding=recoveryAssetBinding(target);
-  if(target.id!=='previous-verified')await verifyRecoveryOrigin({http,target});
-  const run=(await http.gh('/actions/runs/'+options['failed-run-id'])).json();
-  assert.ok(String(run.id)===options['failed-run-id']&&run.path===config.publishWorkflowPath&&run.workflow_id===config.publishWorkflowId&&
-    run.head_branch===config.branch&&run.run_attempt===1&&run.conclusion==='failure'&&run.status==='completed',
-    'Unconfirmed failed publisher run');
-  output('failed_run_id',run.id);
+  if(target.id!=='previous-verified'){
+    await verifyRecoveryOrigin({http,target});
+    const run=(await http.gh('/actions/runs/'+options['failed-run-id'])).json();
+    assert.ok(String(run.id)===options['failed-run-id']&&run.path===config.publishWorkflowPath&&run.workflow_id===config.publishWorkflowId&&
+      run.head_branch===config.branch&&run.run_attempt===1&&run.status==='completed','Unconfirmed failed publisher run');
+    await requireRecoveryIncident(http,config,run,target.id);
+  }
+  output('failed_run_id',options['failed-run-id']);
   output('asset_id',binding.assetId);
   output('release_id',binding.releaseId);
   output('target_sha256',target.targetSha256);

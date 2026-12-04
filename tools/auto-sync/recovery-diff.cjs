@@ -2,7 +2,8 @@
 
 const assert = require('node:assert/strict');
 const {same, sha, revisions} = require('./policy.cjs');
-const {assertPublisherRun, pagesStatus, publisherJobs, validatePagesEvidence} = require('./pages-evidence.cjs');
+const {assertPublisherRun, pagesStatus, validatePagesEvidence} = require('./pages-evidence.cjs');
+const {requireRecoveryIncident,requireCurrentRecoveryIncident} = require('./recovery-target.cjs');
 
 const releaseFile = 'data/sync-release.json';
 const inventoryFile = 'data/sync-files.json';
@@ -40,10 +41,7 @@ async function incidentBinding(http, config, failedRunId, failed, target) {
     failed.release.runId===failedRunId,'Failed run does not own this bundle');
   const run=(await http.gh('/actions/runs/'+failedRunId)).json();
   assertPublisherRun(run,failed.release,config);
-  assert.ok(run.status==='completed' && run.conclusion==='failure','No terminal failed publication to recover');
-  const jobs=await publisherJobs(http,run);
-  assert.ok(jobs.get('build')==='success' && ['success','failure'].includes(jobs.get('deploy')) &&
-    jobs.get('verify')!=='success','Failed deployment jobs are unconfirmed');
+  const reviewed=await requireRecoveryIncident(http,config,run,target.id);
   assert.ok(failed.release.previousVerified?.runId===target.runId &&
     failed.release.previousVerified.sourceSha===target.sourceSha && same(failed.release.previousVerified,target) &&
     (!target.fingerprint || failed.release.previousVerified.fingerprint===target.fingerprint),
@@ -52,7 +50,7 @@ async function incidentBinding(http, config, failedRunId, failed, target) {
   const receiptSha256=files.get(releaseFile)?.sha256;
   const inventorySha256=files.get(inventoryFile)?.sha256;
   assert.equal(inventorySha256,failed.release.filesManifestSha256,'Failed candidate inventory mismatch');
-  const submission=await http.runEvidence(failedRunId,'sync-pages-request','pages-deployment.json');
+  const submission=reviewed ?? await http.runEvidence(failedRunId,'sync-pages-request','pages-deployment.json');
   validatePagesEvidence(submission,{runId:failedRunId,sourceSha:run.head_sha,target:failed.release,receiptSha256,inventorySha256});
   const status=await pagesStatus(http,submission.deploymentId);
   assert.ok(['succeed','deployment_failed','deployment_perms_error','deployment_content_failed','deployment_cancelled'].includes(status),
@@ -102,12 +100,14 @@ async function verifyRecoveryDiff({http,config,previous,failed,failedRunId,targe
   assert.ok(incident.status==='succeed' && observed.release?.runId===incident.runId && same(observed,incident) &&
     observed.receiptEntry?.sha256===incident.receiptSha256 && observed.release.filesManifestSha256===incident.inventorySha256,
     'Public site does not match the documented failed deployment');
+  await requireCurrentRecoveryIncident(http,incident.runId,observed);
   if(checkBytes) {
     await confirmPublicBytes(http,config.siteUrl,next);
     // Recheck the exact public receipt and Pages result after the scan.
     const after=await http.published();
     assert.ok(after.receiptEntry?.sha256===incident.receiptSha256 &&
       await pagesStatus(http,incident.deploymentId)===incident.status,'Recovery baseline changed during scan');
+    await requireCurrentRecoveryIncident(http,incident.runId,after);
   }
   return {status:'PASS',incident,diff};
 }

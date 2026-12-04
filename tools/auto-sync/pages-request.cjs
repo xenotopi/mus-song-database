@@ -8,7 +8,7 @@ const {client} = require('./http.cjs');
 const {requirePagesDeployment} = require('./publication-mode.cjs');
 const {pagesStatus, validatePagesEvidence} = require('./pages-evidence.cjs');
 const {approvalBinding,verifyApproval}=require('./publication-approval.cjs');
-const {requireRecoveryReady,recoveryArchiveGate,resolveRecoveryTarget,recoveryAssetBinding,verifyRecoveryOrigin}=require('./recovery-target.cjs');
+const {requireRecoveryReady,requireCurrentRecoveryIncident,recoveryArchiveGate,resolveRecoveryTarget,recoveryAssetBinding,verifyRecoveryOrigin}=require('./recovery-target.cjs');
 const {same}=require('./policy.cjs');
 
 const terminal = new Set(['deployment_failed', 'deployment_perms_error', 'deployment_content_failed', 'deployment_cancelled']);
@@ -65,7 +65,8 @@ async function recheckArchive({read,env,binding,workflow,archive,approval,settin
   const finalApproval=approvalBinding({...binding,env,path:workflow,incident});
   assert.deepEqual(approval,finalApproval,'Recovery approval binding changed');
   await verifyApproval(read,finalApproval);
-  return confirmAssetIdentity(read,archive);
+  await confirmAssetIdentity(read,archive);
+  await requireCurrentRecoveryIncident(read,incident.runId);
 }
 
 async function confirmAssetIdentity(http,archive){

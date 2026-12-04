@@ -289,7 +289,9 @@ jobs:
           retention-days: 14
   verify:
     needs: [plan, build, deploy]
-    if: needs.deploy.outputs.deployed == 'success'
+    if: >-
+      !cancelled() && needs.deploy.result == 'success' &&
+      needs.deploy.outputs.deployed == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

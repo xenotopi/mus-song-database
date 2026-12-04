@@ -251,6 +251,9 @@ test('manual and completion-event workflows preserve the reviewed permission bou
     env:fenceEnv,run:'node tools/auto-sync/publication-fence.cjs abandon'
   });
   const verify=publisher.jobs.verify;
+  assert.equal(normalizeCondition(verify.if),
+    "!cancelled() && needs.deploy.result == 'success' && needs.deploy.outputs.deployed == 'success'");
+  verify.if=expectedPublisher.jobs.verify.if;
   const requestDownload=verify.steps.findIndex(step=>step.with?.name==='sync-pages-request');
   assert.ok(requestDownload>0);
   assert.equal(verify.steps[requestDownload].with.path,'${{ runner.temp }}/pages');

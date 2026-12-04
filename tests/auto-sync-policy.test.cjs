@@ -63,6 +63,69 @@ test('public marker requires exact Pages success, successful deploy and HTTP ver
     else assert.equal((await c.published()).verified,scenario.expected===true,JSON.stringify(scenario));
   }
 });
+test('CLI output keys can be emitted and match the Workflow steps that consume them',t=>{
+  const root=path.resolve(__dirname,'..');
+  const cli=fs.readFileSync(path.join(root,'tools/auto-sync/cli.cjs'),'utf8');
+  const outputKeys=source=>[...source.matchAll(/\boutput\(\s*'([^']+)'\s*,/g)].map(match=>match[1]);
+  const keys=[...new Set(outputKeys(cli))].sort();
+  assert.equal(outputKeys(cli).length,[...cli.matchAll(/\boutput\(/g)].length-1,'Every output key must be checked');
+  const file=path.join(f.folder(t),'github-output.txt');
+  const helper=cli.match(/^function output\(.*$/m)?.[0];
+  assert.ok(helper,'Missing CLI output writer');
+  const write=require('node:vm').runInNewContext('('+helper+')',{assert,fs,process:{env:{GITHUB_OUTPUT:file}}});
+  const digest='a'.repeat(64);
+  for(const key of keys)write(key,digest);
+  for(const key of ['1bad','bad.key','bad\nkey',''])assert.throws(()=>write(key,digest));
+  assert.throws(()=>write('target_sha256','first\nsecond'));
+  assert.equal(fs.readFileSync(file,'utf8'),keys.map(key=>key+'='+digest+'\n').join(''));
+
+  const main=cli.indexOf('\n(async()=>{status();');
+  const end=cli.indexOf('\n})().catch(',main);
+  assert.ok(main>0&&end>main,'Missing command dispatch');
+  const dispatch=cli.slice(main,end);
+  const branches=[...dispatch.matchAll(/^ +(?:else )?if\(command==='([a-z-]+)'\)/gm)];
+  const outputsByCommand=new Map(branches.map((branch,i)=>[
+    branch[1],new Set(outputKeys(dispatch.slice(branch.index,branches[i+1]?.index)))
+  ]));
+  const buildStart=cli.indexOf('\nasync function build(){');
+  assert.ok(buildStart>0&&buildStart<main,'Missing build command');
+  outputsByCommand.set('build',new Set(outputKeys(cli.slice(buildStart,main))));
+
+  const {yaml}=require(path.join(path.dirname(require.resolve('playwright/package.json')),'../playwright-core/lib/utilsBundle.js'));
+  const referenced=new Set();
+  for(const directory of ['workflows','workflow-templates']){
+    const folder=path.join(root,'.github',directory);
+    for(const name of fs.readdirSync(folder).filter(name=>/\.ya?ml$/.test(name))){
+      const document=yaml.parseDocument(fs.readFileSync(path.join(folder,name),'utf8'));
+      assert.deepEqual(document.errors,[]);
+      const {jobs}=document.toJS();
+      for(const [jobName,job] of Object.entries(jobs)){
+        const cliOutputs=new Map();
+        for(const step of job.steps??[]){
+          const commands=[...(step.run??'').matchAll(/\bnode tools\/auto-sync\/cli\.cjs ([a-z-]+)\b/g)];
+          if(commands.length&&step.id){
+            const produced=new Set();
+            for(const [,command] of commands){
+              assert.ok(outputsByCommand.has(command),'Unknown CLI command '+command);
+              for(const output of outputsByCommand.get(command))produced.add(output);
+            }
+            cliOutputs.set(step.id,produced);
+          }
+        }
+        for(const [,context,producer,key] of JSON.stringify(job).matchAll(/\b(steps|needs)\.([\w-]+)\.outputs\.([\w-]+)/g)){
+          const label=directory+'/'+name+' '+jobName+' references '+producer+'.'+key;
+          if(context==='needs')assert.ok(Object.hasOwn(jobs[producer]?.outputs??{},key),label);
+          if(context==='steps'&&cliOutputs.has(producer)){
+            assert.ok(cliOutputs.get(producer).has(key),label);
+            referenced.add(key);
+          }
+        }
+      }
+    }
+  }
+  assert.ok(referenced.has('target_sha256'),'Recovery must consume the CLI target SHA256');
+});
+
 test('manual and completion-event workflows preserve the reviewed permission boundaries',()=>{
   const {yaml}=require(path.join(path.dirname(require.resolve('playwright/package.json')),'../playwright-core/lib/utilsBundle.js'));
   const github=path.resolve(__dirname,'../.github');

@@ -21,7 +21,7 @@ const freezeForBuild=plan=>freezeSource(plan,{fence:(_action,{payload})=>publica
   payload,env:{...process.env,MUSDB_DIRECT_SOURCE_KEY:sourceSigningKey}
 })});
 const http=client(config,{signingKey,record:r=>records.push(r),recordSigned:r=>signedChecks.push(r)}),read=f=>JSON.parse(fs.readFileSync(f)),save=(n,v)=>fs.writeFileSync(path.join(out,n),JSON.stringify(v,null,2)+'\n');let state='checking';const status=extra=>{const row={schemaVersion:1,state,at:new Date().toISOString(),runUrl:process.env.GITHUB_RUN_ID?'https://github.com/'+config.repository+'/actions/runs/'+process.env.GITHUB_RUN_ID:null,...extra};save('state.json',row);fs.appendFileSync(path.join(out,'state-history.jsonl'),JSON.stringify(row)+'\n');};
-function output(k,v){assert.match(k,/^[a-z_]+$/);assert.ok(!String(v).includes('\n'));if(process.env.GITHUB_OUTPUT)fs.appendFileSync(process.env.GITHUB_OUTPUT,k+'='+v+'\n');}
+function output(k,v){assert.match(k,/^[a-z_][a-z0-9_]*$/);assert.ok(!String(v).includes('\n'));if(process.env.GITHUB_OUTPUT)fs.appendFileSync(process.env.GITHUB_OUTPUT,k+'='+v+'\n');}
 function git(...a){const r=cp.spawnSync('git',['--no-optional-locks','-C',root,...a],{encoding:'utf8',maxBuffer:64*1024*1024});assert.equal(r.status,0,r.stderr);return r.stdout.trim();}
 const fingerprint=()=>policy.sourceFingerprint(root),plan=()=>read(path.resolve(options.plan||path.join(out,'plan.json'))),runInfo=()=>({repository:process.env.GITHUB_REPOSITORY,ref:process.env.GITHUB_REF,event:process.env.GITHUB_EVENT_NAME,sha:git('rev-parse','HEAD'),runId:Number(process.env.GITHUB_RUN_ID),runNumber:Number(process.env.GITHUB_RUN_NUMBER)});
 const completionOptions={maxAgeSeconds:config.maximumReadinessAgeSeconds,stableSeconds:config.minimumStableSeconds};

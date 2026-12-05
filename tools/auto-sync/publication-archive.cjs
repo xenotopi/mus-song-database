@@ -218,17 +218,22 @@ async function confirmArchiveHistory(http,proof,config,{now=Date.now()}={}) {
   // The GitHub updated_at field can change when unrelated Run metadata changes.
   assert.deepEqual({...projectRun(liveRun.json()),updated_at:run.updated_at},run,'Archive conflicts with live Run');
   assert.deepEqual(projectJobs(liveJobs?.json(),run),proof.jobs,'Archive conflicts with live jobs');
-  assert.equal(pages,'succeed','Archive conflicts with live Pages status');
+  // A historical Pages lookup can return HTTP 200 with an empty status.
+  // In that case require both original, identified Artifacts to remain readable.
+  const historicalStatusMissing=pages==='' && proof.schemaVersion===2;
+  assert.ok(pages==='succeed' || historicalStatusMissing,'Archive conflicts with live Pages status');
   await Promise.all(Object.keys(names).map(async key=>{
+    if(historicalStatusMissing)assert.ok(artifacts?.[key] && now<Date.parse(artifacts[key].expiresAt),
+      'Missing historical Pages status requires retained publication Artifacts');
     let actual;
     try { actual=await http.runEvidence(binding.runId,names[key],filenames[key],{expected:artifacts?.[key],now}); }
     catch(error) {
-      if(error.code==='PUBLICATION_EVIDENCE_EXPIRED' && artifacts?.[key] && now>=Date.parse(artifacts[key].expiresAt))return;
+      if(!historicalStatusMissing && error.code==='PUBLICATION_EVIDENCE_EXPIRED' && artifacts?.[key] && now>=Date.parse(artifacts[key].expiresAt))return;
       throw error;
     }
     assert.deepEqual(projectRecord(actual,binding,key==='verification'),proof[key],'Archive conflicts with live artifacts');
   }));
-  return proof;
+  return pages;
 }
 
 async function collectArchiveProof({http,config,binding,paths,releaseId,zip,now=Date.now}) {

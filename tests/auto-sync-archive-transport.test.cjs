@@ -16,6 +16,42 @@ const release={id:123,upload_url:'https://uploads.github.com/repos/'+repository+
 const zipBytes=Buffer.concat([Buffer.from([0,255,80,75,13,10,0]),Buffer.alloc(4092,169)]);
 const asset={name:'site.zip',size:zipBytes.length,sha256:sha(zipBytes),bytes:zipBytes};
 
+test('Release ZIP readback isolates gh state and removes its working directory on success or rejection',async t=>{
+  const childProcess=require('node:child_process');
+  const {spawn}=childProcess;
+  const directories=[];
+  const fixture=`const fs=require('node:fs');
+    fs.mkdirSync('.local/state',{recursive:true});
+    process.stdout.write(Buffer.from(process.argv[1],'hex'));
+    if(process.argv[2]==='hold')setInterval(()=>{},1000);`;
+  t.mock.method(childProcess,'spawn',(program,args,options)=>{
+    assert.equal(program,'gh');
+    assert.equal(args[args.indexOf('--method')+1],'GET');
+    assert.equal(path.dirname(options.cwd),os.tmpdir());
+    assert.notEqual(options.cwd,process.cwd());
+    directories.push(options.cwd);
+    const mode=directories.length===3?'hold':'exit';
+    return spawn(process.execPath,['-e',fixture,zipBytes.toString('hex'),mode],options);
+  });
+  const {readReleaseZip}=require('../tools/auto-sync/archive-readback.cjs');
+  const binding={repo:repository,token:'mock-token',zip:{id:84,size:asset.size,sha256:asset.sha256}};
+  const readback=await readReleaseZip({...binding,inspect:filename=>{
+    assert.equal(path.dirname(filename),directories[0]);
+    assert.ok(fs.existsSync(path.join(directories[0],'.local','state')));
+    return fs.readFileSync(filename);
+  }});
+  assert.deepEqual(readback,zipBytes);
+  assert.equal(fs.existsSync(directories[0]),false);
+
+  const rejectInspection=()=>assert.fail('Inspecting unverified bytes');
+  await assert.rejects(readReleaseZip({...binding,inspect:rejectInspection,
+    zip:{...binding.zip,sha256:'0'.repeat(64)}}),/SHA256 or size mismatch/);
+  assert.equal(fs.existsSync(directories[1]),false);
+  await assert.rejects(readReleaseZip({...binding,inspect:rejectInspection,
+    zip:{...binding.zip,size:1024}}),/Oversized ZIP readback/);
+  assert.equal(fs.existsSync(directories[2]),false);
+});
+
 async function loopback(t,reply){
   const calls=[];
   const server=http.createServer((request,response)=>{

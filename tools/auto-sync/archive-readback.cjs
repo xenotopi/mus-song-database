@@ -23,7 +23,8 @@ async function readReleaseZip({repo,token,zip,inspect=inspectZip}) {
   try {
     const child=spawn('gh',['api','--hostname','github.com','--method','GET',
       'repos/'+repo+'/releases/assets/'+zip.id,'-H','Accept: application/octet-stream'],
-    {env,signal,windowsHide:true,stdio:['ignore','pipe','ignore']});
+    {cwd:directory,env,signal,windowsHide:true,stdio:['ignore','pipe','ignore']});
+    const closed=new Promise(resolve=>child.once('close',resolve));
     const complete=new Promise((resolve,reject)=>{
       child.once('error',()=>reject(new Error('ZIP readback transport failed')));
       child.once('close',code=>code===0?resolve():reject(new Error('ZIP readback failed')));
@@ -36,11 +37,16 @@ async function readReleaseZip({repo,token,zip,inspect=inspectZip}) {
       hash.update(bytes);
       done(null,bytes);
     }});
+    const written=pipeline(child.stdout,meter,fs.createWriteStream(filename,{flags:'wx'}),{signal});
     try {
-      await Promise.all([complete,pipeline(child.stdout,meter,fs.createWriteStream(filename,{flags:'wx'}),{signal})]);
+      await Promise.all([complete,written]);
       assert.ok(size===zip.size && hash.digest('hex')===zip.sha256,'Release Asset SHA256 or size mismatch');
       return inspect(filename);
-    } finally { if(child.exitCode===null)child.kill(); }
+    } finally {
+      if(child.exitCode===null)child.kill();
+      // Windows keeps the temporary working directory open until gh exits.
+      await Promise.allSettled([closed,written]);
+    }
   } finally { fs.rmSync(directory,{recursive:true,force:true}); }
 }
 

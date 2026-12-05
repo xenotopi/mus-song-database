@@ -77,9 +77,13 @@ async function confirmAssetIdentity(http,archive){
 }
 
 async function submitPages({env, binding:prepared, existing, save, fetcher=fetch,
-  read=client(config,{fetch:fetcher,token:env.GITHUB_TOKEN}), now=Date.now, sleep=wait,recheck=recheckArchive,onBlocked=()=>{}}) {
+  read,now=Date.now,sleep=wait,recheck=recheckArchive,onBlocked=()=>{}}) {
   requirePagesDeployment(env);
   const {archive,approval,...binding}=prepared;
+  let deadline=Infinity;
+  read??=client(config,{fetch:fetcher,token:env.GITHUB_TOKEN,retryGet:binding.kind==='publish',
+    getDeadline:()=>binding.kind==='publish'?deadline:Infinity,
+    record:entry=>{if(entry.status==='RETRY'||entry.status==='FAIL')console.warn('MUSDB_PAGES_GET '+JSON.stringify(entry));}});
   const workflow = binding.kind==='recovery' ? '.github/workflows/auto-sync-pages-migration.yml' : config.publishWorkflowPath;
   const environment = binding.kind==='recovery' ? 'github-pages' : 'musdb-sync-signing';
   assert.ok(['publish','recovery'].includes(binding.kind) && env.GITHUB_TOKEN && env.GITHUB_RUN_ATTEMPT==='1' &&
@@ -117,7 +121,7 @@ async function submitPages({env, binding:prepared, existing, save, fetcher=fetch
   const {id}=await response.json();
   const evidence=validatePagesEvidence({...journal,deploymentId:String(id ?? ''),status:'SUBMITTED'},binding);
   save(evidence);
-  const deadline=now()+10*60_000;
+  deadline=now()+10*60_000;
   do {
     const status=await pagesStatus(read,evidence.deploymentId);
     if(status==='succeed'||terminal.has(status)){

@@ -6,7 +6,8 @@ const config=require('../tools/auto-sync/config.json');
 const {assertOwnerDispatch,approvalBinding,approvalComment,verifyApproval}=require('../tools/auto-sync/publication-approval.cjs');
 const {submitPages,recheckArchive}=require('../tools/auto-sync/pages-request.cjs');
 const {verifiedPublication}=require('../tools/auto-sync/pages-evidence.cjs');
-const {verifyRecoveryDiff}=require('../tools/auto-sync/recovery-diff.cjs');
+const {verifyRecoveryDiff,verifyRestoredSite}=require('../tools/auto-sync/recovery-diff.cjs');
+const {client}=require('../tools/auto-sync/http.cjs');
 const {selectRecoveryTarget,resolveRecoveryTarget,requireRecoveryReady,requireCurrentRecoveryIncident,
   recoveryArchiveGate,recoveryAssetBinding}=require('../tools/auto-sync/recovery-target.cjs');
 const {sha}=require('../tools/auto-sync/policy.cjs');
@@ -98,7 +99,7 @@ function recoveryFixture({pages='succeed',visible='failed',wrongBytes=false,proo
       assert.notEqual(path,'.nojekyll','Archive-only control file must not be used as an HTTP URL');
       const content=contents[visible][path]??(leftover?contents.failed[path]:undefined);
       if(content===undefined&&options.allow404)return null;
-      return {bytes:Buffer.from(wrongBytes&&path==='index.html'?'unexplained live change':content)};
+      return {bytes:Buffer.from(wrongBytes&&path==='index.html'?'x'.repeat(Buffer.byteLength(content)):content)};
     },
   };
   return {http,config,previous,failed,failedRunId:runId,target:pinned,checkBytes:true,get reads(){return reads;}};
@@ -128,6 +129,89 @@ test('unknown deployment, mixed or altered site, wrong deployment evidence and m
   const fixture=recoveryFixture();
   fixture.failed.rows=fixture.failed.rows.filter(row=>row.path!=='index.html');
   await assert.rejects(verifyRecoveryDiff(fixture),/missing an existing URL/);
+});
+
+function mockPublicReads(fixture,responses) {
+  const reads=[];
+  const fixtureGet=fixture.http.get;
+  // Use the real GET client so a simulated HTTP response has the production error shape.
+  fixture.http.get=client(config,{fetch:async(endpoint,{method})=>{
+    assert.equal(method,'GET');
+    const path=endpoint.pathname.slice(1);
+    reads.push(path);
+    const status=responses[path]?.shift();
+    if(status!==undefined)return new Response(null,{status});
+    const result=await fixtureGet(endpoint,{allow404:true});
+    return result===null?new Response(null,{status:404}):new Response(result.bytes);
+  }}).get;
+  return reads;
+}
+
+function retryLog(t) {
+  const waits=t.mock.method(globalThis,'setTimeout',(callback)=>queueMicrotask(callback));
+  const warnings=t.mock.method(console,'warn',()=>{});
+  return {
+    delays:()=>waits.mock.calls.map(call=>call.arguments[1]),
+    entries:()=>warnings.mock.calls.map(({arguments:[message]})=>{
+      assert.match(message,/^MUSDB_RECOVERY_PUBLIC_GET_RETRY /);
+      return JSON.parse(message.slice(message.indexOf(' ')+1));
+    }),
+  };
+}
+
+test('pre-recovery full scan retries only the affected GET at 2, 4 and 8 seconds',async t=>{
+  const log=retryLog(t),fixture=recoveryFixture();
+  const reads=mockPublicReads(fixture,{'index.html':[503,503,503]});
+  assert.equal((await verifyRecoveryDiff(fixture)).status,'PASS');
+  assert.equal(reads.filter(path=>path==='index.html').length,4);
+  assert.equal(reads.filter(path=>path!=='index.html').length,3);
+  assert.deepEqual(log.delays(),[2000,4000,8000]);
+  assert.deepEqual(log.entries(),[2000,4000,8000].map((delayMs,i)=>({path:'index.html',retry:i+1,delayMs})));
+});
+
+test('post-recovery full scan retries both restored files and removed-path checks',async t=>{
+  const log=retryLog(t),fixture=recoveryFixture({visible:'old'});
+  const {http,previous,target}=fixture;
+  http.published=async()=>({...target,verified:true,receiptEntry:{sha256:target.receiptSha256}});
+  const removed='data/snapshots/new.json';
+  const reads=mockPublicReads(fixture,{'index.html':[503],[removed]:[503]});
+  await verifyRestoredSite(http,config,previous,target,[removed]);
+  assert.equal(reads.filter(path=>path==='index.html').length,2);
+  assert.equal(reads.filter(path=>path===removed).length,2);
+  assert.deepEqual(log.entries().map(entry=>entry.path).sort(),[removed,'index.html']);
+  assert.deepEqual(log.delays(),[2000,2000]);
+});
+
+test('four HTTP 503 responses stop the scan before the final publication check',async t=>{
+  const log=retryLog(t),fixture=recoveryFixture();
+  const reads=mockPublicReads(fixture,{'index.html':[503,503,503,503]});
+  const published=t.mock.method(fixture.http,'published');
+  await assert.rejects(verifyRecoveryDiff(fixture),/Read HTTP 503/);
+  assert.equal(reads.filter(path=>path==='index.html').length,4);
+  assert.equal(published.mock.callCount(),1);
+  assert.equal(log.entries().length,3);
+});
+
+test('a missing or altered file and HTTP 502 still stop without retry',async t=>{
+  const log=retryLog(t);
+  for(const [status,reason] of [[404,/Read HTTP 404/],[502,/Read HTTP 502/],[undefined,/Unexpected public bytes/]]){
+    const fixture=recoveryFixture({wrongBytes:status===undefined});
+    const reads=mockPublicReads(fixture,{'index.html':status===undefined?[]:[status]});
+    await assert.rejects(verifyRecoveryDiff(fixture),reason);
+    assert.equal(reads.filter(path=>path==='index.html').length,1);
+  }
+  assert.deepEqual(log.delays(),[]);
+  assert.deepEqual(log.entries(),[]);
+});
+
+test('a 503 from publication metadata remains outside the recovery file retry',async t=>{
+  const log=retryLog(t),fixture=recoveryFixture();
+  const get=client(config,{fetch:async()=>new Response(null,{status:503})}).get;
+  const published=t.mock.method(fixture.http,'published',()=>get(new URL('data/current.json',config.siteUrl)));
+  await assert.rejects(verifyRecoveryDiff(fixture),/Read HTTP 503/);
+  assert.equal(published.mock.callCount(),1);
+  assert.equal(fixture.reads,0);
+  assert.deepEqual(log.entries(),[]);
 });
 
 function verifySkippedFixture(){

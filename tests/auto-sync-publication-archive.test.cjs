@@ -10,7 +10,8 @@ const {test}=require('node:test');
 // Archive tests supply their own keys, including the unconfigured case.
 const {publicationArchivePublicKey:_configuredKey,publicationArchiveKeys:_configuredRegistry,...defaults}=
   require('../tools/auto-sync/config.json');
-const {sha}=require('../tools/auto-sync/policy.cjs');
+const {sha,deploymentGate}=require('../tools/auto-sync/policy.cjs');
+const {authorizeAutomaticBuild}=require('../tools/auto-sync/completion-event.cjs');
 const {client}=require('../tools/auto-sync/http.cjs');
 const {archiveBinding,archiveReleaseBody,collectArchiveProof,confirmArchiveHistory,loadArchive,signArchive,verifyArchive}=require('../tools/auto-sync/publication-archive.cjs');
 const {resolveRecoveryTarget,requireRecoveryReady,recoveryArchiveGate,selectRecoveryTarget,recoveryAssetBinding}=require('../tools/auto-sync/recovery-target.cjs');
@@ -18,7 +19,7 @@ const {recoveryDiff}=require('../tools/auto-sync/recovery-diff.cjs');
 const {submitPages,recheckArchive}=require('../tools/auto-sync/pages-request.cjs');
 const {approvalBinding,approvalComment}=require('../tools/auto-sync/publication-approval.cjs');
 const {storeArchive,inspectZip,memoryJournal}=require('../tools/auto-sync/archive-published.cjs');
-const {makeEvidenceReader}=require('../tools/auto-sync/pages-evidence.cjs');
+const {makeEvidenceReader,verifiedReviewedRestoration}=require('../tools/auto-sync/pages-evidence.cjs');
 
 const pair={dataRevision:'sha256-'+'b'.repeat(64),outputRevision:'sha256-'+'c'.repeat(64)};
 const asJson=value=>({json:()=>structuredClone(value)});
@@ -40,7 +41,7 @@ function runAt(id,sourceSha=commit){
     event:'workflow_run',status:'completed',conclusion:'success',updated_at:stamp};
 }
 
-async function fixture(runId=45000000002){
+async function fixture(runId=45000000002,artifactExpiry=expiry){
   const current={...pair,revision:pair.outputRevision,manifest:'./'+pair.outputRevision+'/manifest.json'};
   const manifest={...pair,revision:pair.outputRevision};
   const inventory={schemaVersion:1,files:[]};
@@ -53,7 +54,7 @@ async function fixture(runId=45000000002){
     inventorySha256:binding.inventorySha256,deploymentId:'pages-'+runId,artifactId:203,status:'succeed'};
   const verified={...submission,verification:'VERIFIED'};
   const names=['sync-pages-request','sync-pages-verification'];
-  const artifacts=names.map((name,index)=>({id:201+index,name,expired:false,expires_at:expiry,digest:'sha256:'+hash('a'),workflow_run:{id:runId}}));
+  const artifacts=names.map((name,index)=>({id:201+index,name,expired:false,expires_at:artifactExpiry,digest:'sha256:'+hash('a'),workflow_run:{id:runId}}));
   const state={artifacts,run,jobs,submission,verified,pages:'succeed'};
   const assets=new Map();
   const mocks=new Map();
@@ -133,6 +134,134 @@ test('premature expiry, API refusal, live verification contradictions and non-su
   await assert.rejects(f.reader.publicationArchive(f.binding),/HTTP verification/);
   f.state.pages='deployment_failed';
   await assert.rejects(f.reader.publicationArchive(f.binding),/live Pages/);
+});
+
+test('an empty old Pages status trusts matching retained historical evidence alone',async()=>{
+  const f=await fixture(undefined,'2099-01-01T00:00:00.000Z');
+  f.state.pages='';
+  const archive=await f.online.publicationArchive(f.binding,{readZip:true,withIdentity:true});
+  assert.equal(archive.historicalPagesStatus,'');
+  assert.deepEqual(archive.proof,f.proof);
+  assert.equal((await f.online.published()).verified,false);
+  await assert.rejects(collectArchiveProof({http:f.reader,config,binding:f.binding,paths:f.proof.paths,
+    releaseId:f.proof.releaseId,zip:f.proof.zip,now:()=>Date.parse(stamp)+1000}),/Archive Pages/);
+});
+
+test('empty old Pages status requires valid signatures, exact original Artifacts and successes',async()=>{
+  const f=await fixture(undefined,'2099-01-01T00:00:00.000Z');
+  f.state.pages='';
+  f.state.verified={...f.state.verified,verification:'FAILED'};
+  await assert.rejects(f.online.publicationArchive(f.binding),/HTTP verification/);
+  f.state.verified={...f.state.verified,verification:'VERIFIED'};
+  f.state.jobs[2].conclusion='skipped';
+  await assert.rejects(f.online.publicationArchive(f.binding),/job did not succeed/);
+  f.state.jobs[2].conclusion='success';
+  f.state.artifacts[0].digest='sha256:'+hash('0');
+  await assert.rejects(f.online.publicationArchive(f.binding),/Artifact identity changed/);
+  f.state.artifacts[0].digest=f.proof.artifacts.submission.digest;
+  f.state.artifacts[0].expired=true;
+  await assert.rejects(f.online.publicationArchive(f.binding),/expiry/);
+  f.state.artifacts[0].expired=false;
+  const offline={...f.reader,gh:async endpoint=>{
+    if(endpoint.startsWith('/pages/deployments/'))throw Error('Read HTTP 503');
+    return f.reader.gh(endpoint);
+  }};
+  await assert.rejects(confirmArchiveHistory(offline,f.proof,config),/503/);
+  for(const status of [undefined,'deployment_failed','deployment_cancelled','deployment_queued',' ']){
+    f.state.pages=status;
+    await assert.rejects(f.online.publicationArchive(f.binding),/live Pages/);
+  }
+  f.state.pages='';
+  const signed=JSON.parse(f.assets.get(89));
+  f.assets.set(89,asBytes({...signed,signature:Buffer.alloc(64).toString('base64')}));
+  await assert.rejects(f.online.publicationArchive(f.binding),/hash|SHA256|signature/i);
+});
+
+test('reviewed restored baseline binds the active Pages deployment even though the recovery Run failed',async()=>{
+  const runId=47469730603,sourceSha='f68f63fc883157e30a229450f77483b97fef3491';
+  const restoredAt='2026-12-05T03:00:33Z',endpoint='/actions/runs/'+runId;
+  const receiptSha256='2df4702b629455d0b7a1c79fe4bad95605b4b34be71fedf2441d52766dcc3e4c';
+  const proof={binding:{runId:47293788999,target:pair,receiptSha256,inventorySha256:hash('e')},releaseId:468927368,
+    zip:{id:831391662,sha256:'732510ec558a16215b03c184eb3995e9827471223ca7402476be90dc3c685eb2'}};
+  const requester={id:311514545},run={...runAt(runId,sourceSha),event:'workflow_dispatch',actor:requester,triggering_actor:requester,
+    workflow_id:425703665,path:'.github/workflows/auto-sync-pages-migration.yml',conclusion:'failure'};
+  const jobs=['prepare','approve','deploy'].map(name=>({name,run_id:runId,head_sha:sourceSha,status:'completed',
+    conclusion:name==='deploy'?'failure':'success'}));
+  jobs[2].steps=[
+    {name:'Run node tools/auto-sync/pages-request.cjs',conclusion:'success',completed_at:restoredAt},
+    {name:'Verify restored public bytes and keep the coordinator lease',conclusion:'failure'}
+  ];
+  const approvals=[{state:'approved',user:requester,environments:[{name:'musdb-pages-approval'}],
+    comment:'MUSDB recovery a038da38d5e5fac8632ee289944d0f89080e4004b289c9ed76891683f01674a6'}];
+  const deployments=[{id:8302863740,sha:sourceSha,environment:'github-pages'}];
+  const pages={status:'succeed'};
+  const submission={...proof.binding,schemaVersion:1,kind:'recovery',runId,sourceSha,attempt:1,
+    deploymentId:sourceSha,artifactId:15911335762,status:'succeed'};
+  const api=new Map([[endpoint,run],[endpoint+'/attempts/1/jobs?per_page=100',{total_count:3,jobs}],
+    [endpoint+'/approvals',approvals],['/deployments?environment=github-pages&per_page=1',deployments],
+    ['/pages/deployments/'+sourceSha,pages]]);
+  const http={gh:async key=>{assert.ok(api.has(key));return asJson(api.get(key));},
+    runEvidence:async(id,name,file,{expected})=>{
+      assert.equal(id,runId);
+      assert.equal(name,'sync-recovery-evidence');
+      assert.equal(file,'pages-deployment.json');
+      assert.equal(expected.id,15911782006);
+      return submission;
+    }};
+  const check=()=>verifiedReviewedRestoration(http,proof,config);
+  assert.equal(await check(),restoredAt);
+  assert.equal(run.conclusion,'failure');
+  assert.equal(await verifiedReviewedRestoration(http,{...proof,binding:{...proof.binding,runId:runId+1}},config),null);
+  for(const status of ['','deployment_failed']){
+    pages.status=status;
+    await assert.rejects(check(),/no longer confirmed by Pages/);
+  }
+  pages.status='succeed';
+  const old=deployments[0].id;
+  deployments[0].id=old+1;
+  await assert.rejects(check(),/no longer the latest/);
+  deployments[0].id=old;
+  submission.receiptSha256=hash('0');
+  await assert.rejects(check(),/does not bind/);
+  submission.receiptSha256=receiptSha256;
+  approvals[0].comment='unrelated approval';
+  await assert.rejects(check(),/approval changed/);
+});
+
+test('new signed completion can build over the restored publisher and still requires Pages opt-in',async()=>{
+  const now=Date.parse('2026-12-05T03:30:00Z');
+  const latest={
+    dataRevision:'sha256-cd904713a558ae3d2b5b978d243646a4caa6427d1e7256a2200b7a552663febe',
+    outputRevision:'sha256-201bb3b60b42d93c7b7157a4251163ffcb042f081541ea694a1460c4de90e7cc'
+  };
+  const previous=await fixture(47293788999,'2099-01-01T00:00:00.000Z');
+  const published={...previous.published,runState:'success',runNumber:10,publishedAt:'2026-12-05T03:00:33Z'};
+  const ready={schemaVersion:1,state:'ready',authority:'shared-update-completion-v1',...latest,
+    allStepsSucceeded:true,updateLogWritten:true,activeUpdate:false,completionId:'qa-new-completion',source:'pc',
+    sourceImageSha256:hash('e'),observedAt:new Date(now-1000).toISOString(),completedAt:new Date(now-100000).toISOString()};
+  const completionNotice={schemaVersion:2,completionIdSha256:sha(ready.completionId),sourceImageSha256:ready.sourceImageSha256,...latest};
+  const actor={id:311514545};
+  const settings={...config,repositoryId:repo.id,monitorWorkflowId:425885956,trustedDispatchActorId:actor.id};
+  const mainSha='f'.repeat(40);
+  const invocation={event:'workflow_run',protected:true,repositoryId:repo.id,ref:'refs/heads/main',runAttempt:1,sha:mainSha};
+  const run={id:48000000001,status:'completed',conclusion:'success',path:settings.monitorWorkflowPath,
+    head_sha:mainSha,head_branch:'main',event:'workflow_dispatch',run_attempt:1,workflow_id:settings.monitorWorkflowId,
+    repository:{...repo,full_name:config.repository},head_repository:{...repo,full_name:config.repository},actor,triggering_actor:actor};
+  const candidate={repository:config.repository,monitorRunId:run.id,sourceSha:mainSha,decision:'CHECK',target:latest,
+    fingerprint:hash('f'),retryFailedRunId:null,completionNotice};
+  const http={latest:async()=>latest,published:async()=>published,mainSha:async()=>mainSha,readReadiness:async()=>ready,
+    lastFailure:async()=>({id:47318729723,head_sha:commit,updated_at:'2026-12-04T10:00:00Z'})};
+  const decision=await authorizeAutomaticBuild({http,candidate,run,config:settings,invocation,mainSha,enabled:true,completionOptions:{now}});
+  assert.equal(decision.decision,'BUILD');
+  assert.equal(decision.reason,'DATA_CHANGED');
+  assert.equal(decision.sourceImageSha256,ready.sourceImageSha256);
+  const checks={capture:'PASS',validator:'PASS',integrity:'PASS',provenance:'VERIFIED',bindings:'PASS',derived:'PASS',
+    privacy:'PASS',regressions:'PASS',browser:'PASS'};
+  const plan={...decision,sourceSha:mainSha};
+  const gate={config:settings,context:{...invocation,repository:config.repository,mainSha,runId:run.id+1,runNumber:11},
+    plan,latest,fingerprint:plan.fingerprint,published,readiness:ready,checks,now};
+  assert.throws(()=>deploymentGate({...gate,enabledVariable:'false'}),/Publication disabled by repository variable/);
+  assert.equal(deploymentGate({...gate,enabledVariable:'true'}).status,'DEPLOY_ALLOWED');
 });
 
 test('changed ZIP, replaced proof Asset, deleted Asset and changed tag are rejected',async()=>{

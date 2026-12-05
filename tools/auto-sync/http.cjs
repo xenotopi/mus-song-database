@@ -3,7 +3,7 @@ const assert=require('node:assert/strict');
 const {execFileSync}=require('node:child_process');
 const {sha,revisions}=require('./policy.cjs');
 const {makeReadinessReader}=require('./readiness-client.cjs');
-const {makeEvidenceReader,verifiedPredecessor,verifiedPublication}=require('./pages-evidence.cjs');
+const {makeEvidenceReader,verifiedPredecessor,verifiedPublication,verifiedReviewedRestoration}=require('./pages-evidence.cjs');
 const {archiveBinding,loadArchive,confirmArchiveHistory,maxZip}=require('./publication-archive.cjs');
 const {readReleaseZip}=require('./archive-readback.cjs');
 function client(config,{fetch=global.fetch,record=()=>{},recordSigned=()=>{},token=process.env.GITHUB_TOKEN,env=process.env,signingKey,decodeEvidence,downloadReleaseAsset}={}){
@@ -40,8 +40,8 @@ function client(config,{fetch=global.fetch,record=()=>{},recordSigned=()=>{},tok
  async function publicationArchive(expected,{readZip=false,withIdentity=false}={}){
   const http={gh,runEvidence,releaseAsset,verifyArchiveZip};
   const result=await loadArchive({http,config,expected,readZip,withIdentity});
-  await confirmArchiveHistory(http,withIdentity?result.proof:result,config);
-  return result;
+  const historicalPagesStatus=await confirmArchiveHistory(http,withIdentity?result.proof:result,config);
+  return withIdentity?{...result,historicalPagesStatus}:result;
  }
  async function latest(){const u=new URL(api);u.searchParams.set('action','revision');const p=(await get(u,{maxBytes:16384})).json();assert.equal(p.success,true);const pair=revisions(p.data);return{...pair,readiness:null};}
  async function mainSha(){const p=(await gh('/commits/'+config.branch)).json();assert.match(p.sha,/^[a-f0-9]{40}$/);return p.sha;}
@@ -69,11 +69,15 @@ function client(config,{fetch=global.fetch,record=()=>{},recordSigned=()=>{},tok
   assert.equal(sha(inventory.bytes),release.filesManifestSha256,'Public file inventory changed');
   const receiptSha256=sha(markerResponse.bytes);
   let verified=Boolean(run && await verifiedPublication({http:{gh,runEvidence},release,receiptSha256,run,config}));
+  let restoredAt;
   if(!verified && (config.publicationArchivePublicKey || config.publicationArchiveKeys) && run?.conclusion==='success') {
    try {
-    const proof=await publicationArchive(archiveBinding(release,receiptSha256),{readZip:true});
-    run=proof.run;
-    verified=true;
+    const {proof,historicalPagesStatus}=await publicationArchive(archiveBinding(release,receiptSha256),{readZip:true,withIdentity:true});
+    if(historicalPagesStatus==='')restoredAt=await verifiedReviewedRestoration({gh,runEvidence},proof,config);
+    if(historicalPagesStatus==='succeed' || restoredAt){
+     run=proof.run;
+     verified=true;
+    }
    } catch {
     // A missing or conflicting archive cannot turn an unverified run into a baseline.
    }
@@ -90,7 +94,7 @@ function client(config,{fetch=global.fetch,record=()=>{},recordSigned=()=>{},tok
    }
   }
   return {...pair,fingerprint:release.fingerprint,runId:release.runId,runNumber:run?.run_number,runState:run?.conclusion||run?.status,
-    verified,publishedAt:run?.updated_at,release,lastVerified,snapshotManifest:manifest,
+    verified,publishedAt:restoredAt||run?.updated_at,release,lastVerified,snapshotManifest:manifest,
     receiptEntry:{path:'data/sync-release.json',bytes:markerResponse.bytes.length,sha256:receiptSha256}};
  }
  async function lastFailure(){const response=await get('https://api.github.com/repos/'+config.repository+'/actions/workflows/'+encodeURIComponent(config.publishWorkflowPath.split('/').at(-1))+'/runs?branch='+encodeURIComponent(config.branch)+'&status=failure&per_page=1',{allow404:true});return response?.json().workflow_runs?.[0]||null;}

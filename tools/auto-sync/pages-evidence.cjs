@@ -10,6 +10,25 @@ const historical = require('./recovery-targets.json')['pages-44928928159'];
 const digest = /^[a-f0-9]{64}$/;
 const pageId = /^[a-zA-Z0-9_-]{1,128}$/;
 
+// Run 47469730603 remains a failed workflow. Its successful Pages request
+// was independently verified against all public ZIP files and 593 removed paths.
+const reviewedRestoration = {
+  runId:47469730603, workflowId:425703665, actorId:311514545,
+  workflow:'.github/workflows/auto-sync-pages-migration.yml',
+  sourceSha:'f68f63fc883157e30a229450f77483b97fef3491',
+  pagesArtifactId:15911335762, repositoryDeploymentId:8302863740,
+  targetRunId:47293788999, releaseId:468927368, assetId:831391662,
+  zipSha256:'732510ec558a16215b03c184eb3995e9827471223ca7402476be90dc3c685eb2',
+  receiptSha256:'2df4702b629455d0b7a1c79fe4bad95605b4b34be71fedf2441d52766dcc3e4c',
+  publishedAt:'2026-12-05T03:00:33Z',
+  approvalSha256:'cc9859c52b02432c671cb645fa6668acae282ed008500f09b662d456a0e0c87d',
+  artifact:{
+    id:15911782006,name:'sync-recovery-evidence',runId:47469730603,
+    digest:'sha256:c816a0d7665a8e5721bab58b241033445a6ef74cea8b0a8ea9b914a09b2637e8',
+    expiresAt:'2027-03-05T02:48:59Z'
+  }
+};
+
 function assertPublisherRun(run, release, config) {
   const repositoryId = Number(config.signedReadiness.repositoryId);
   assert.ok(run.id === release.runId && run.head_branch === config.branch && run.head_sha === release.sourceSha &&
@@ -90,6 +109,48 @@ async function verifiedPredecessor(http, previous, currentRunId, config) {
   }
 }
 
+async function verifiedReviewedRestoration(http,proof,config) {
+  const pinned=reviewedRestoration;
+  const {binding}=proof;
+  if(binding.runId!==pinned.targetRunId || binding.receiptSha256!==pinned.receiptSha256)return null;
+  assert.ok(proof.releaseId===pinned.releaseId && proof.zip.id===pinned.assetId &&
+    proof.zip.sha256===pinned.zipSha256,'Reviewed restoration ZIP changed');
+  const endpoint='/actions/runs/'+pinned.runId;
+  const [run,jobs,approvals,deployments]=await Promise.all([
+    http.gh(endpoint),http.gh(endpoint+'/attempts/1/jobs?per_page=100'),http.gh(endpoint+'/approvals'),
+    http.gh('/deployments?environment=github-pages&per_page=1')
+  ]).then(results=>results.map(r=>r.json()));
+  const repoId=Number(config.signedReadiness.repositoryId);
+  assert.ok(run.id===pinned.runId && run.workflow_id===pinned.workflowId && run.path===pinned.workflow &&
+    run.head_sha===pinned.sourceSha && run.head_branch===config.branch && run.run_attempt===1 &&
+    run.repository?.id===repoId && run.head_repository?.id===repoId && run.event==='workflow_dispatch' &&
+    run.actor?.id===pinned.actorId && run.triggering_actor?.id===pinned.actorId &&
+    run.status==='completed' && run.conclusion==='failure','Reviewed restoration Run changed');
+  assert.ok(approvals.length===1 && approvals[0].state==='approved' && approvals[0].user?.id===pinned.actorId &&
+    approvals[0].environments?.length===1 && approvals[0].environments[0].name==='musdb-pages-approval' &&
+    typeof approvals[0].comment==='string' && sha(approvals[0].comment)===pinned.approvalSha256,
+    'Reviewed restoration approval changed');
+  assert.ok(jobs.total_count===3 && jobs.jobs?.length===3,'Incomplete reviewed restoration jobs');
+  for(const [name,conclusion] of [['prepare','success'],['approve','success'],['deploy','failure']]){
+    const matches=jobs.jobs.filter(j=>j.name===name && j.run_id===run.id && j.head_sha===run.head_sha);
+    assert.ok(matches.length===1 && matches[0].status==='completed' && matches[0].conclusion===conclusion,
+      'Reviewed restoration job changed');
+  }
+  const steps=jobs.jobs.find(j=>j.name==='deploy').steps;
+  assert.ok(steps?.some(s=>s.name.includes('tools/auto-sync/pages-request.cjs') && s.conclusion==='success' &&
+    s.completed_at===pinned.publishedAt) && steps.some(s=>s.name==='Verify restored public bytes and keep the coordinator lease' &&
+    s.conclusion==='failure'),'Reviewed restoration steps changed');
+  assert.ok(deployments.length===1 && deployments[0].id===pinned.repositoryDeploymentId &&
+    deployments[0].sha===pinned.sourceSha && deployments[0].environment==='github-pages',
+    'Reviewed restoration is no longer the latest recovery deployment');
+  const submission=await http.runEvidence(pinned.runId,pinned.artifact.name,'pages-deployment.json',{expected:pinned.artifact});
+  validatePagesEvidence(submission,{...binding,runId:pinned.runId,sourceSha:pinned.sourceSha});
+  assert.ok(submission.kind==='recovery' && submission.status==='succeed' && submission.artifactId===pinned.pagesArtifactId &&
+    submission.deploymentId===pinned.sourceSha && await pagesStatus(http,submission.deploymentId)==='succeed',
+    'Reviewed restoration is no longer confirmed by Pages');
+  return pinned.publishedAt;
+}
+
 function readArchiveEntry({repository, artifact, file, token, limit=512*1024}) {
   assert.ok(Number.isSafeInteger(artifact.id) && artifact.id > 0 && artifact.digest?.startsWith('sha256:') &&
     Number.isSafeInteger(artifact.size_in_bytes) && artifact.size_in_bytes > 0 && artifact.size_in_bytes <= limit,
@@ -145,4 +206,4 @@ function makeEvidenceReader({gh, config, token, decode=readArchiveEntry}) {
 }
 
 module.exports = {assertPublisherRun, makeEvidenceReader, pagesStatus, publisherJobs, validatePagesEvidence,
-  verifiedPredecessor, verifiedPublication,artifactIdentity,listEvidenceArtifacts};
+  verifiedPredecessor, verifiedPublication, verifiedReviewedRestoration, artifactIdentity,listEvidenceArtifacts};

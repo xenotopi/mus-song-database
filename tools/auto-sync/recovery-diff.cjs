@@ -9,6 +9,7 @@ const releaseFile = 'data/sync-release.json';
 const inventoryFile = 'data/sync-files.json';
 // The pinned Pages upload action excludes this archive control file.
 const archiveOnly = '.nojekyll';
+const publicReadRetryMs = [2000,4000,8000];
 
 function rowsOf(site) {
   const result = new Map(site.rows.map(row=>[row.path,row]));
@@ -66,17 +67,33 @@ async function confirmPublicBytes(http, siteUrl, rows, absent=[]) {
     .concat(absent.map(path=>({path,absent:true})));
   const url=new URL(siteUrl);
   let cursor=0, firstError;
+  async function readPublicFile(row, options) {
+    const endpoint=new URL(row.path,url);
+    for(let retries=0;;retries++) {
+      try {
+        return await http.get(endpoint,options);
+      } catch(error) {
+        // http.get reports HTTP status through its status assertion.
+        const delayMs=publicReadRetryMs[retries];
+        if(delayMs===undefined || endpoint.origin!==url.origin || error?.code!=='ERR_ASSERTION' ||
+          error.actual!==503 || error.expected!==200 || error.message.split('\n',1)[0]!=='Read HTTP 503') throw error;
+        if(firstError) throw firstError;
+        await new Promise(resolve=>setTimeout(resolve,delayMs));
+        if(firstError) throw firstError;
+        console.warn('MUSDB_RECOVERY_PUBLIC_GET_RETRY '+JSON.stringify({path:row.path,retry:retries+1,delayMs}));
+      }
+    }
+  }
   await Promise.all(Array.from({length:Math.min(12,list.length)},async()=>{
     while(!firstError && cursor<list.length) {
       const row=list[cursor++];
       try {
-        const endpoint=new URL(row.path,url);
         if(row.absent) {
-          assert.equal(await http.get(endpoint,{allow404:true,maxBytes:16*1024*1024}),null,
+          assert.equal(await readPublicFile(row,{allow404:true,maxBytes:16*1024*1024}),null,
             'Failed release path still visible: '+row.path);
           continue;
         }
-        const content=await http.get(endpoint,{maxBytes:Math.max(1,row.bytes)});
+        const content=await readPublicFile(row,{maxBytes:Math.max(1,row.bytes)});
         assert.ok(content.bytes.length===row.bytes && sha(content.bytes)===row.sha256,
           'Unexpected public bytes at '+row.path);
       } catch(error) { firstError??=error; }

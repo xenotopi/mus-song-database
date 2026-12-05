@@ -1,5 +1,86 @@
 'use strict';
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');const p=require('../tools/auto-sync/policy.cjs'),{client}=require('../tools/auto-sync/http.cjs'),f=require('./helpers/auto-sync-fixture.cjs');
+
+const getSettings=require('../tools/auto-sync/config.json');
+const getTarget=new URL('/data/snapshots/sha256-'+'1'.repeat(64)+'/releases/R0075.json',getSettings.siteUrl);
+
+test('publication GET handles 503, a connection reset and an interrupted response within one shared deadline',async()=>{
+  const reads=[],delays=[],requests=[];
+  const signedPart='not-for-logs';
+  const networkError=code=>new TypeError('fetch failed '+signedPart,{cause:{code}});
+  const unavailable=new Response('unavailable',{status:503});
+  const interrupted=new Response(new ReadableStream({start(stream){stream.error(networkError('UND_ERR_SOCKET'));}}));
+  const clean=Response.json({safe:true});
+  const responses=[unavailable,networkError('ECONNRESET'),interrupted,clean];
+  const http=client(getSettings,{retryGet:true,record:row=>reads.push(row),retryWait:async ms=>{delays.push(ms);},
+    fetch:async(url,options)=>{
+      assert.equal(url.href,getTarget.href);
+      assert.equal(options.method,'GET');
+      assert.equal(options.body,undefined);
+      assert.equal(options.headers.authorization,undefined);
+      requests.push(options.signal);
+      const response=responses.shift();
+      if(response instanceof Error)throw response;
+      return response;
+    }});
+  const result=await http.get(getTarget);
+  assert.deepEqual(result.json(),{safe:true});
+  assert.equal(p.sha(result.bytes),reads.at(-1).sha256);
+  assert.equal(unavailable.bodyUsed,true);
+  assert.deepEqual(delays,[2000,4000,8000]);
+  assert.ok(requests.length===4&&requests.every(signal=>signal===requests[0]));
+  assert.deepEqual(reads.map(row=>[row.status,row.retries,row.httpStatus??row.transportCode]),
+    [['RETRY',1,503],['RETRY',2,'ECONNRESET'],['RETRY',3,'UND_ERR_SOCKET'],[200,3,undefined]]);
+  assert.ok(!JSON.stringify(reads).includes(signedPart));
+});
+
+test('publication GET stops after three retries and does not schedule a retry past its caller deadline',async()=>{
+  for(const bounded of [false,true]){
+    let calls=0;
+    const reads=[];
+    const http=client(getSettings,{retryGet:true,getDeadline:()=>bounded?Date.now()+1500:Infinity,
+      record:row=>reads.push(row),retryWait:async()=>{},fetch:async()=>{calls++;return new Response(null,{status:503});}});
+    await assert.rejects(http.get(getTarget),/Read HTTP 503/);
+    assert.equal(calls,bounded?1:4);
+    assert.equal(reads.at(-1).status,'FAIL');
+    assert.equal(reads.at(-1).retries,bounded?0:3);
+  }
+});
+
+test('publication GET stops on invalid content, unexpected status, redirect, and non-transient transport errors',async()=>{
+  const redirected=new Response(null,{status:503});
+  Object.defineProperty(redirected,'url',{value:'https://elsewhere.invalid/redirect'});
+  for(const [response,message] of [
+    ...[401,403,404,410,429,502,504].map(code=>[new Response(null,{status:code}),new RegExp('Read HTTP '+code)]),
+    [new Response('long',{headers:{'content-length':'10'}}),/Oversized response/],
+    [new Response('long'),/Oversized response body/],
+    [redirected,/Unexpected redirect/],
+    [new TypeError('private URL or data',{cause:{code:'ERR_TLS_CERT_ALTNAME_INVALID'}}),/ERR_TLS_CERT_ALTNAME_INVALID/],
+    [new TypeError('private URL or data'),/GET transport failed \(UNKNOWN\)/]
+  ]){
+    let calls=0;
+    const reads=[];
+    const http=client(getSettings,{retryGet:true,record:row=>reads.push(row),retryWait:()=>assert.fail('unexpected retry'),
+      fetch:async()=>{calls++;if(response instanceof Error)throw response;return response;}});
+    await assert.rejects(http.get(getTarget,{maxBytes:2}),message);
+    assert.equal(calls,1);
+    assert.equal(reads[0].retries,0);
+    assert.ok(!JSON.stringify(reads).includes('private URL'));
+  }
+  const http=client(getSettings,{retryGet:true,retryWait:()=>assert.fail('unexpected retry'),
+    fetch:async()=>new Response(null,{status:404})});
+  assert.equal(await http.get(getTarget,{allow404:true}),null);
+  await assert.rejects(http.get(new URL('https://elsewhere.invalid/a')),/u.origin/);
+});
+
+test('default HTTP client leaves recovery 503 handling to the existing PR #25 loop',async()=>{
+  let calls=0;
+  const http=client(getSettings,{retryWait:()=>assert.fail('double retry'),
+    fetch:async()=>{calls++;return new Response(null,{status:503});}});
+  await assert.rejects(http.get(getTarget),error=>error.code==='ERR_ASSERTION'&&error.actual===503&&error.expected===200&&
+    error.message.split('\n',1)[0]==='Read HTTP 503');
+  assert.equal(calls,1);
+});
 const observed=()=>({latest:f.target,published:{...f.old,fingerprint:f.fingerprint,verified:true},fingerprint:f.fingerprint,readiness:f.readiness()});
 test('unchanged verified revision and source is NO_OP even without new completion receipt',()=>{const x=observed();x.published={...f.target,verified:true,fingerprint:f.fingerprint};x.readiness=null;assert.equal(p.decide(x).decision,'NO_OP');});
 test('a new data revision requests a build while source-only changes also rebuild',()=>{assert.equal(p.decide(observed()).reason,'DATA_CHANGED');const x=observed();x.published={...f.target,verified:true,fingerprint:'f'.repeat(64)};assert.equal(p.decide(x).reason,'SOURCE_CHANGED');});
@@ -14,9 +95,9 @@ test('source fingerprint includes renderer/Web sources but ignores generated sna
 test('public state separates GAS readiness, incomplete Pages publication and last verified publication',()=>{const state=p.publicState({latest:f.target,published:{...f.old,verified:true,publishedAt:'2026-11-01T00:00:00Z'},run:{status:'in_progress',phase:'validating',url:'https://github.com/example'}});assert.equal(state.state,'validating');assert.deepEqual(state.lastPublished,f.old);assert.equal(state.apiReadyDoesNotMeanPagesPublished,true);assert.equal(p.publicState({latest:f.target,run:{conclusion:'failure'}}).state,'failed');});
 test('a failed current release keeps the independently verified previous revision visible',()=>{const state=p.publicState({latest:f.target,published:{...f.target,verified:false,runState:'failure',lastVerified:{...f.old,verified:true,publishedAt:'2026-11-01T00:00:00Z'}}});assert.equal(state.state,'failed');assert.deepEqual(state.lastPublished,f.old);assert.equal(state.publishedAt,'2026-11-01T00:00:00Z');});
 function response(value,status=200){return new Response(JSON.stringify(value),{status,headers:{'content-type':'application/json'}});}
-test('monitor revision GET has no retry, body save, Chrome dependency or all-data actions',async()=>{let calls=0;const c=client(f.config,{fetch:async(url,init)=>{calls++;assert.equal(new URL(url).searchParams.get('action'),'revision');assert.equal(init.method,'GET');assert.equal(init.headers.authorization,undefined);return response({success:true,data:f.target});},token:'secret-for-github-only'});assert.deepEqual(await c.latest(),{...f.target,readiness:null});assert.equal(calls,1);});
-for(const status of [403,429,500])test('HTTP '+status+' blocks monitoring without automatic retry',async()=>{let calls=0;const c=client(f.config,{fetch:async()=>{calls++;return response({},status);}});await assert.rejects(c.latest(),/Read HTTP/);assert.equal(calls,1);});
-test('incomplete API envelope and timeout reject without extra requests',async()=>{for(const kind of ['partial','timeout']){let calls=0;const c=client(f.config,{fetch:async()=>{calls++;if(kind==='timeout')throw new DOMException('timed out','TimeoutError');return response({success:true,data:{dataRevision:f.target.dataRevision}});}});await assert.rejects(c.latest());assert.equal(calls,1);}});
+test('a successful monitor observation sends exactly one anonymous revision GET',async()=>{let calls=0;const c=client(f.config,{retryGet:true,fetch:async(url,init)=>{calls++;assert.equal(new URL(url).searchParams.get('action'),'revision');assert.equal(init.method,'GET');assert.equal(init.headers.authorization,undefined);return response({success:true,data:f.target});},token:'secret-for-github-only'});assert.deepEqual(await c.latest(),{...f.target,readiness:null});assert.equal(calls,1);});
+for(const status of [403,429,500])test('HTTP '+status+' blocks monitoring without automatic retry',async()=>{let calls=0;const c=client(f.config,{retryGet:true,fetch:async()=>{calls++;return response({},status);}});await assert.rejects(c.latest(),/Read HTTP/);assert.equal(calls,1);});
+test('incomplete API envelope and timeout reject without extra requests',async()=>{for(const kind of ['partial','timeout']){let calls=0;const c=client(f.config,{retryGet:true,fetch:async()=>{calls++;if(kind==='timeout')throw new DOMException('timed out','TimeoutError');return response({success:true,data:{dataRevision:f.target.dataRevision}});}});await assert.rejects(c.latest());assert.equal(calls,1);}});
 test('HTTP adapter refuses unknown hosts, actions and cross-project readiness',async()=>{let calls=0;const c=client(f.config,{fetch:async()=>{calls++;return response({});}});for(const u of ['https://evil.invalid/a','http://mus-song-db.com/','https://script.google.com/macros/s/other/exec?action=revision','https://script.google.com/macros/s/public-fixture/exec?action=updateAll'])await assert.rejects(c.get(u));assert.equal(calls,0);});
 const productionConfig=require('../tools/auto-sync/config.json');
 function publicationFixture({runId=2,sourceSha=f.sourceSha,fingerprint=f.fingerprint,runConclusion='success',
@@ -391,7 +472,7 @@ for (const outcome of ['NO_OP','CHECK','BLOCKED','FAIL']) test('monitor CLI reco
   revisionUrl.searchParams.set('action','revision');
   const repo='https://api.github.com/repos/'+settings.repository;
   const replies=[
-    [revisionUrl.href,outcome==='FAIL'?503:200,{success:true,data:f.target}],
+    ...Array.from({length:outcome==='FAIL'?4:1},()=>[revisionUrl.href,outcome==='FAIL'?503:200,{success:true,data:f.target}]),
     ...fixture.replies.map(([route,payload])=>{
       if(route.startsWith('/data/'))return [new URL(route,site).href,200,payload];
       const query=route.endsWith('/jobs')||route.endsWith('/artifacts')?'?per_page=100':'';
@@ -406,7 +487,7 @@ for (const outcome of ['NO_OP','CHECK','BLOCKED','FAIL']) test('monitor CLI reco
     require(${JSON.stringify(configFile)}).enabled=true;
     const moduleUnderTest=require(${JSON.stringify(path.join(root,'tools/auto-sync/http.cjs'))});
     const original=moduleUnderTest.client,evidence=${JSON.stringify(fixture.evidence)};
-    moduleUnderTest.client=(config,options)=>original(config,{...options,token:'fixture-reader',
+    moduleUnderTest.client=(config,options)=>original(config,{...options,token:'fixture-reader',retryWait:async()=>{},
       decodeEvidence:({artifact})=>artifact.name==='sync-pages-request'?evidence:{...evidence,verification:'VERIFIED'}});
     const replies=${JSON.stringify(replies)};
     global.fetch=async (url,init)=>{
@@ -429,15 +510,17 @@ for (const outcome of ['NO_OP','CHECK','BLOCKED','FAIL']) test('monitor CLI reco
   const state=JSON.parse(fs.readFileSync(path.join(dir,'state.json')));
   const network=JSON.parse(fs.readFileSync(path.join(dir,'http-summary-monitor.json')));
   assert.deepEqual(network.signedChecks,[]);
-  assert.equal(network.retries,0);
+  assert.equal(network.retries,outcome==='FAIL'?3:0);
   assert.equal(network.contentWrites,0);
   assert.equal(network.rawHttpBodiesSaved,false);
-  assert.equal(network.reads.length,outcome==='BLOCKED'?0:outcome==='FAIL'?1:replies.length);
+  assert.equal(network.reads.length,outcome==='BLOCKED'?0:outcome==='FAIL'?4:replies.length);
   const planFile=path.join(dir,'plan.json');
   if (outcome==='FAIL') {
     assert.equal(state.state,'failed');
     assert.match(state.error,/Read HTTP 503/);
-    assert.equal(network.reads[0].status,'FAIL');
+    assert.deepEqual(network.reads.slice(0,3).map(row=>[row.status,row.httpStatus,row.delayMs]),
+      [['RETRY',503,2000],['RETRY',503,4000],['RETRY',503,8000]]);
+    assert.equal(network.reads.at(-1).status,'FAIL');
     assert.equal(fs.existsSync(planFile),false);
     assert.equal(fs.existsSync(outputs),false);
     return;

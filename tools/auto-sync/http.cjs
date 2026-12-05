@@ -1,15 +1,100 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {execFileSync}=require('node:child_process');
+const {setTimeout:wait}=require('node:timers/promises');
 const {sha,revisions}=require('./policy.cjs');
 const {makeReadinessReader}=require('./readiness-client.cjs');
 const {makeEvidenceReader,verifiedPredecessor,verifiedPublication,verifiedReviewedRestoration}=require('./pages-evidence.cjs');
 const {archiveBinding,loadArchive,confirmArchiveHistory,maxZip}=require('./publication-archive.cjs');
 const {readReleaseZip}=require('./archive-readback.cjs');
-function client(config,{fetch=global.fetch,record=()=>{},recordSigned=()=>{},token=process.env.GITHUB_TOKEN,env=process.env,signingKey,decodeEvidence,downloadReleaseAsset}={}){
+const retryDelays=[2000,4000,8000];
+const transientCodes=new Set(['EAI_AGAIN','ECONNRESET','EPIPE','ETIMEDOUT','UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT',
+ 'UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT']);
+const otherCodes=new Set(['ENOTFOUND','ECONNREFUSED','ENETUNREACH','EHOSTUNREACH','CERT_HAS_EXPIRED','SELF_SIGNED_CERT_IN_CHAIN',
+ 'DEPTH_ZERO_SELF_SIGNED_CERT','UNABLE_TO_VERIFY_LEAF_SIGNATURE','ERR_TLS_CERT_ALTNAME_INVALID','UND_ERR_INVALID_ARG',
+ 'UND_ERR_CONTENT_LENGTH_MISMATCH','ERR_STREAM_PREMATURE_CLOSE']);
+
+function transportError(error){
+ const cause=error?.cause??error;
+ const codes=Array.isArray(cause?.errors)?cause.errors.map(item=>item?.code):[cause?.code];
+ const temporary=codes.length>0&&codes.every(code=>transientCodes.has(code));
+ const code=error?.name==='TimeoutError'?'TIMEOUT':error?.name==='AbortError'?'ABORTED':
+  codes.map(value=>transientCodes.has(value)||otherCodes.has(value)?value:'UNKNOWN').filter((value,i,all)=>all.indexOf(value)===i).join(',')||'UNKNOWN';
+ return Object.assign(new Error('GET transport failed ('+code+')'),{transportCode:code,temporary});
+}
+
+async function responseBytes(response,maxBytes){
+ assert.ok(Number(response.headers.get('content-length')||0)<=maxBytes,'Oversized response');
+ const chunks=[];
+ let size=0;
+ try{
+  for await(const chunk of response.body){
+   size+=chunk.length;
+   assert.ok(size<=maxBytes,'Oversized response body');
+   chunks.push(chunk);
+  }
+ }catch(error){
+  if(error instanceof assert.AssertionError)throw error;
+  throw transportError(error);
+ }
+ return Buffer.concat(chunks);
+}
+
+function client(config,{fetch=global.fetch,record=()=>{},recordSigned=()=>{},token=process.env.GITHUB_TOKEN,env=process.env,
+ signingKey,decodeEvidence,downloadReleaseAsset,retryGet=false,getDeadline=()=>Infinity,retryWait=wait}={}){
  const api=new URL(config.apiUrl),site=new URL(config.siteUrl);assert.equal(api.protocol,'https:');assert.equal(api.hostname,'script.google.com');assert.equal(site.origin,'https://mus-song-db.com');
- async function get(url,{allow404=false,allow410=false,maxBytes=4*1024*1024}={}){const u=new URL(url),gas=u.hostname==='script.google.com',github=u.origin==='https://api.github.com';assert.ok(u.protocol==='https:'&&!u.username&&!u.password);assert.ok(u.origin===site.origin||github||gas);if(gas){assert.equal(u.origin+u.pathname,api.origin+api.pathname);assert.equal(u.searchParams.get('action'),'revision');}if(github)assert.ok(u.pathname.startsWith('/repos/'+config.repository+'/'));const headers={accept:'application/json','cache-control':'no-cache'};if(github&&token)headers.authorization='Bearer '+token;
-  const begin=Date.now();try{const r=await fetch(u,{method:'GET',headers,signal:AbortSignal.timeout(30000)});if(r.url){const final=new URL(r.url);assert.ok(gas?['script.google.com','script.googleusercontent.com'].includes(final.hostname):final.origin===u.origin,'Unexpected redirect');}if((allow404&&r.status===404)||(allow410&&r.status===410)){record({host:u.hostname,path:u.pathname,status:r.status,ms:Date.now()-begin});return null;}assert.equal(r.status,200,'Read HTTP '+r.status);assert.ok(Number(r.headers.get('content-length')||0)<=maxBytes,'Oversized response');const chunks=[];let size=0;for await(const chunk of r.body){size+=chunk.length;assert.ok(size<=maxBytes,'Oversized response body');chunks.push(chunk);}const bytes=Buffer.concat(chunks);record({host:u.hostname,path:u.pathname,status:200,bytes:bytes.length,sha256:sha(bytes),ms:Date.now()-begin});return{bytes,json:()=>JSON.parse(bytes.toString('utf8'))};}catch(e){record({host:u.hostname,path:u.pathname,status:'FAIL',error:e.message,ms:Date.now()-begin,retries:0});throw e;}}
+ async function get(url,{allow404=false,allow410=false,maxBytes=4*1024*1024}={}){
+  const u=new URL(url),gas=u.hostname==='script.google.com',github=u.origin==='https://api.github.com';
+  assert.ok(u.protocol==='https:'&&!u.username&&!u.password);
+  assert.ok(u.origin===site.origin||github||gas);
+  if(gas){assert.equal(u.origin+u.pathname,api.origin+api.pathname);assert.equal(u.searchParams.get('action'),'revision');}
+  if(github)assert.ok(u.pathname.startsWith('/repos/'+config.repository+'/'));
+  const headers={accept:'application/json','cache-control':'no-cache'};
+  if(github&&token)headers.authorization='Bearer '+token;
+  const begin=Date.now(),deadline=Math.min(begin+30_000,getDeadline());
+  const location={host:u.hostname,path:u.pathname};
+  const signal=AbortSignal.timeout(Math.max(0,deadline-begin));
+  let retries=0;
+  const report=(status,details={})=>record({...location,status,...details,ms:Date.now()-begin,retries});
+  async function readOnce(){
+   let response;
+   try{
+    try{response=await fetch(u,{method:'GET',headers,signal});}catch(error){throw transportError(error);}
+    if(response.url){
+     const final=new URL(response.url);
+     assert.ok(gas?['script.google.com','script.googleusercontent.com'].includes(final.hostname):final.origin===u.origin,'Unexpected redirect');
+    }
+    if((allow404&&response.status===404)||(allow410&&response.status===410)){
+     report(response.status);
+     return null;
+    }
+    assert.equal(response.status,200,'Read HTTP '+response.status);
+    const bytes=await responseBytes(response,maxBytes);
+    report(200,{bytes:bytes.length,sha256:sha(bytes)});
+    return{bytes,json:()=>JSON.parse(bytes.toString('utf8'))};
+   }finally{
+    if(response?.body&&!response.bodyUsed)await response.body.cancel().catch(()=>{});
+   }
+  }
+  try{
+   while(!signal.aborted&&Date.now()<deadline){
+    try{return await readOnce();}catch(error){
+     const http503=error instanceof assert.AssertionError&&error.actual===503&&error.expected===200&&
+      error.message.split('\n',1)[0]==='Read HTTP 503';
+     const delayMs=retryDelays[retries];
+     if(!retryGet||!(http503||error.temporary)||delayMs===undefined||signal.aborted||Date.now()+delayMs>=deadline)throw error;
+     await retryWait(delayMs,undefined,{signal});
+     if(signal.aborted||Date.now()>=deadline)throw error;
+     retries++;
+     report('RETRY',{delayMs,...(http503?{httpStatus:503}:{transportCode:error.transportCode})});
+    }
+   }
+   throw new Error('GET deadline exceeded');
+  }catch(error){
+   report('FAIL',{error:error.message.split('\n',1)[0],...(error.transportCode?{transportCode:error.transportCode}:{})});
+   throw error;
+  }
+ }
  const gh=(path,options)=>get('https://api.github.com/repos/'+config.repository+path,options);
  const runEvidence=makeEvidenceReader({gh,config,token,decode:decodeEvidence});
  async function releaseAsset(id,limit){

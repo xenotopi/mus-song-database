@@ -65,7 +65,31 @@ const fmt = formatDate;
 const params=new URLSearchParams(location.search),initialQuery=params.get("q")||"",searchInput=document.getElementById("searchInput"),searchButton=document.getElementById("searchButton"),summaryText=document.getElementById("summaryText"),summaryCount=document.getElementById("summaryCount"),status=document.getElementById("status"),resultsArea=document.getElementById("resultsArea");let activeTab="all",latestData=null;const navigationSearchSource=window.MusDbAnalytics?.consumeSearchSource()||null;searchInput.value=initialQuery;
 let searchGeneration = 0;
 const normalize=v=>String(v||"").normalize("NFKC").toLowerCase().replace(/[’'`´]/g,"").replace(/[μµ]/g,"μ").replace(/[\u3041-\u3096]/g,c=>String.fromCharCode(c.charCodeAt(0)+0x60)).replace(/[\s　・･／/～〜\-—_:：!！?？,.，。()（）【】［］「」『』"“”♡♥♪]+/g,"");
-function highlight(value,query){const text=String(value||""),nt=normalize(text),nq=normalize(query);if(!nq)return esc(text);const i=nt.indexOf(nq);if(i<0)return esc(text);return `${esc(text.slice(0,i))}<span class="highlight">${esc(text.slice(i,i+query.length))}</span>${esc(text.slice(i+query.length))}`}
+const highlightSegmenter=typeof Intl.Segmenter==="function"?new Intl.Segmenter():null;
+function highlight(value,query){
+  const text=String(value||""),normalizedQuery=normalize(query);
+  if(!normalizedQuery)return esc(text);
+  const match=normalize(text).indexOf(normalizedQuery);
+  if(match<0)return esc(text);
+  const matchEnd=match+normalizedQuery.length,compatibilityText=text.normalize("NFKC");
+  const segments=highlightSegmenter?.segment(text)??text.matchAll(/.\p{M}*/gsu);
+  let sourceStart=0,compatibilityOffset=0,normalizedOffset=0,start;
+  for(const part of segments){
+    const end=part.index+(part.segment??part[0]).length;
+    const prefix=text.slice(0,end).normalize("NFKC");
+    // A prefix that changes when the next segment is included still belongs to that segment.
+    if(!compatibilityText.startsWith(prefix))continue;
+    const nextOffset=normalizedOffset+normalize(prefix.slice(compatibilityOffset)).length;
+    if(normalizedOffset<=match&&match<nextOffset)start=sourceStart;
+    if(start!==undefined&&matchEnd<=nextOffset){
+      return `${esc(text.slice(0,start))}<span class="highlight">${esc(text.slice(start,end))}</span>${esc(text.slice(end))}`;
+    }
+    sourceStart=end;
+    compatibilityOffset=prefix.length;
+    normalizedOffset=nextOffset;
+  }
+  return esc(text);
+}
 function titleWithChevron(value,query){
   const title=document.createElement("span");
   title.innerHTML=highlight(value,query);

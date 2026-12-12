@@ -2,8 +2,9 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),http=require('node:http'),cp=require('node:child_process'),os=require('node:os');
 const {chromium}=require('playwright'),root=path.resolve(__dirname,'..');let browser,server,base,shots;
 const cases={末尾:'長い日本語の正式な名前末尾',MID:'開始MID終了',Special:'Special <img src=x onerror="window.__xss=1"> & 🎵末尾',Alias:'正式な表示名',Long:'LongUnbrokenEnglishTitle'.repeat(6)+'長い日本語の複数人名義＆二人目＆三人目','🎵':'音楽🎵'};
+const normalizedCases=[['halation','Snow halation','halation'],['magicday','前・Ｍａｇｉｃ／Ｄａｙ！','Ｍａｇｉｃ／Ｄａｙ'],['がらす','前・ｶﾞﾗｽ後','ｶﾞﾗｽ']];
 function payload(q){
- const title=cases[q]||q,alias=q==='Alias'?'<愛称>&"別名':'',results=q==='none'?{singers:[],songs:[],releases:[],events:[],venues:[]}:{
+ const title=cases[q]||normalizedCases.find(([query])=>query===q)?.[1]||q,alias=q==='Alias'?'<愛称>&"別名':'',results=q==='none'?{singers:[],songs:[],releases:[],events:[],venues:[]}:{
   singers:[{singerId:'SN0059',displayName:title,matchAlias:alias,songCount:10,eventCount:12},{singerId:'SN0072',displayName:title+'＆二人目',matchAlias:alias}],
   songs:[{songId:'S003',songName:title,matchAlias:alias,recordingCd:'正式なCD',version:'通常'}],
   releases:[{releaseId:'R0052',releaseName:title,matchAlias:alias,classification:'特典',releaseType:'全巻購入特典'}],
@@ -32,6 +33,20 @@ async function chip(p,selector){
 }
 async function records(p){return p.locator('.result-row').evaluateAll(rows=>rows.map(e=>({href:e.getAttribute('href'),text:e.textContent.replace(/\s+/g,' ').trim(),highlight:[...e.querySelectorAll('.result-title .highlight')].map(e=>e.textContent).join('')})));}
 for(const width of[1280,390]){
+ test(`Search highlights the original title range after normalization ${width}`,async()=>{
+  for(const [query,title,expected] of normalizedCases){
+   const c=await open(width,query);
+   try{
+    const titles=c.p.locator('.result-row .result-title');
+    assert.equal(await titles.count(),6);
+    for(const t of await titles.all()){
+     assert.ok((await t.textContent()).startsWith(title));
+     assert.equal((await t.locator('.highlight').allTextContents()).join(''),expected);
+     assert.equal(await t.locator('.mus-title-tail .mus-link-chevron svg').count(),1);
+    }
+   }finally{await healthy(c);}
+  }
+ });
  test(`Search five TYPE A categories, safe highlight/alias and tabs ${width}`,async()=>{
   const c=await open(width),old=await open(width,'末尾',true);
   try{for(const q of Object.keys(cases)){
@@ -66,7 +81,7 @@ test('Common mobile drawer audit: focus/ARIA/close and unchanged footer',async()
 test('Common header full-results button and Enter preserve q navigation',async()=>{
  for(const mode of['button','Enter']){const c=await open(1280);try{const input=c.p.locator('#globalSearchInput');await input.fill('Alias');await c.p.locator('.global-suggest-all').waitFor();const expected=base+'/search.html?q=Alias';await Promise.all([c.p.waitForURL(expected,{waitUntil:'commit'}),mode==='Enter'?input.press('Enter'):c.p.locator('.global-suggest-all').click()]);await c.p.locator('.alias-match').first().waitFor();assert.equal(await c.p.evaluate(()=>document.URL),expected);}finally{await healthy(c);}}
 });
-test('Search normalization, highlighting, generation guard and analytics source remain unchanged',()=>{
+test('Search normalization, generation guard and analytics source remain unchanged',()=>{
  const before=cp.execFileSync('git',['show','HEAD:search.html'],{encoding:'utf8'}),after=fs.readFileSync(path.join(root,'search.html'),'utf8');
- for(const prefix of['const normalize=','function highlight(','let searchGeneration','async function runSearch(','function resultCountFor(']){const line=text=>text.split(/\r?\n/).find(line=>line.startsWith(prefix));assert.equal(line(after),line(before),prefix);}
+ for(const prefix of['const normalize=','let searchGeneration','async function runSearch(','function resultCountFor(']){const line=text=>text.split(/\r?\n/).find(line=>line.startsWith(prefix));assert.equal(line(after),line(before),prefix);}
 });
